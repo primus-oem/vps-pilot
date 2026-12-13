@@ -121,7 +121,31 @@ jobs:
         run: |
           flags=(--oidc)
           if [[ "${{ inputs.pre_release }}" == "true" ]]; then flags+=(--pre-release); fi
-          npx vsce publish "${flags[@]}" --packagePath ../dist/*.vsix
+          # One package at a time: the Marketplace can silently drop platform
+          # packages uploaded in quick succession. A package that is already
+          # live is skipped, so re-running this workflow is safe.
+          for package in ../dist/*.vsix; do
+            echo "::group::$(basename "$package")"
+            if output=$(npx vsce publish "${flags[@]}" --packagePath "$package" 2>&1); then
+              echo "$output"
+            elif grep -qi "already exists" <<<"$output"; then
+              echo "$output"
+              echo "::notice::$(basename "$package") is already published; skipped"
+            else
+              echo "$output"
+              echo "::error::Publishing $(basename "$package") failed"
+              exit 1
+            fi
+            echo "::endgroup::"
+            sleep 45
+          done
+      - name: Verify every platform is live on the Marketplace
+        working-directory: extension
+        run: >-
+          node scripts/verify-marketplace.mjs
+          --version ${{ needs.version.outputs.version }}
+          --targets linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64
+          --timeout 1800 --interval 60
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
