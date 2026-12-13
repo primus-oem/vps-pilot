@@ -114,7 +114,17 @@ func Open(ctx context.Context, databasePath string) (*Store, error) {
 	if runtime.GOOS == "windows" && len(dsnPath) >= 2 && dsnPath[1] == ':' {
 		dsnPath = "/" + dsnPath
 	}
-	dsn := (&url.URL{Scheme: "file", Path: dsnPath}).String() + "?mode=rw"
+	// Several local processes share this database (CLI, MCP server and the
+	// editor). WAL lets readers run during a write, busy_timeout makes a
+	// writer wait for the lock instead of failing with SQLITE_BUSY, and
+	// immediate transactions take the write lock up front so a transaction
+	// never fails while upgrading from a read lock.
+	query := url.Values{}
+	query.Set("mode", "rw")
+	query.Set("_txlock", "immediate")
+	query.Add("_pragma", "busy_timeout(10000)")
+	query.Add("_pragma", "journal_mode(WAL)")
+	dsn := (&url.URL{Scheme: "file", Path: dsnPath, RawQuery: query.Encode()}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open state database: %w", err)

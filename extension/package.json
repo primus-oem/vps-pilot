@@ -2,7 +2,7 @@
   "name": "vps-pilot",
   "displayName": "VPS Pilot",
   "description": "Plan, approve and deploy Docker Compose services on your own servers over SSH — with digest-bound plans, terminal-only approval and an MCP server for AI agents.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "PetruReaboi",
   "preview": true,
   "pricing": "Free",

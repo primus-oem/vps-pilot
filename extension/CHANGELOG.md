@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 — Preview
+
+- Fixed: a write to the local state could fail with "database is locked" when the editor, the MCP server and the CLI used it at the same time. Writers now wait for the lock, and reads no longer block writes (SQLite WAL).
+- Packages for every platform (Linux, macOS Intel and Apple Silicon, Windows) are published; 0.1.0 reached the Marketplace only for macOS Apple Silicon.
+
 ## 0.1.0 — Preview
 
 First preview release.
