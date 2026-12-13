@@ -26,7 +26,7 @@ func New(store *state.Store) *Planner {
 	return &Planner{store: store}
 }
 
-func (p *Planner) Create(ctx context.Context, applicationID, environment string, selected []string) (application.ReleasePlan, error) {
+func (p *Planner) Create(ctx context.Context, applicationID, environment string, selected []string, overrides application.ReleaseOverrides) (application.ReleasePlan, error) {
 	stored, err := p.store.GetApplication(ctx, applicationID)
 	if err != nil {
 		return application.ReleasePlan{}, err
@@ -35,11 +35,14 @@ func (p *Planner) Create(ctx context.Context, applicationID, environment string,
 	if err := json.Unmarshal([]byte(stored.Manifest), &manifest); err != nil {
 		return application.ReleasePlan{}, fmt.Errorf("decode stored application manifest: %w", err)
 	}
-	plan, err := application.CreateReleasePlan(&manifest, environment, selected)
+	plan, err := application.CreateReleasePlan(&manifest, environment, selected, overrides)
 	if err != nil {
 		return application.ReleasePlan{}, err
 	}
 	if err := BindHostIdentities(ctx, p.store, &plan); err != nil {
+		return application.ReleasePlan{}, err
+	}
+	if err := BindSecrets(ctx, p.store, &plan); err != nil {
 		return application.ReleasePlan{}, err
 	}
 	if err := application.RefreshDigest(&plan); err != nil {
@@ -100,6 +103,75 @@ func BindHostIdentities(ctx context.Context, store *state.Store, plan *applicati
 		target.HostIdentityDigest = digest
 	}
 	return nil
+}
+
+// BindSecrets records the current provisioned version of every secret declared
+// by a selected service on every target it deploys to. A missing binding stops
+// planning with the exact command that provisions it.
+func BindSecrets(ctx context.Context, store *state.Store, plan *application.ReleasePlan) error {
+	selected := make(map[string]bool, len(plan.Selected))
+	for _, name := range plan.Selected {
+		selected[name] = true
+	}
+	plan.Secrets = nil
+	for _, service := range plan.Services {
+		if !selected[service.Name] {
+			continue
+		}
+		for _, targetID := range service.Hosts {
+			target, ok := targetByID(*plan, targetID)
+			if !ok {
+				return fmt.Errorf("service %q target %q is missing from the plan", service.Name, targetID)
+			}
+			for _, name := range service.SecretNames {
+				binding, err := store.GetSecretBinding(ctx, plan.Application, plan.Environment, target.SSHAlias, service.Name, name)
+				if err != nil {
+					return fmt.Errorf("secret %q for service %q on %q is not provisioned; run: vps-pilot secret bind -application %s -environment %s -host %s -service %s -name %s",
+						name, service.Name, target.SSHAlias, plan.Application, plan.Environment, target.SSHAlias, service.Name, name)
+				}
+				plan.Secrets = append(plan.Secrets, application.ReleaseSecret{
+					Service: service.Name, Target: target.ID, Name: name,
+					Version: binding.Version, ReferenceDigest: binding.Reference,
+				})
+			}
+		}
+	}
+	sort.Slice(plan.Secrets, func(i, j int) bool {
+		left, right := plan.Secrets[i], plan.Secrets[j]
+		if left.Service != right.Service {
+			return left.Service < right.Service
+		}
+		if left.Target != right.Target {
+			return left.Target < right.Target
+		}
+		return left.Name < right.Name
+	})
+	return nil
+}
+
+// VerifySecretBindings confirms that every secret version bound into the plan
+// is still the current, unrevoked binding for its scope.
+func VerifySecretBindings(ctx context.Context, store *state.Store, plan application.ReleasePlan) error {
+	for _, secret := range plan.Secrets {
+		target, ok := targetByID(plan, secret.Target)
+		if !ok {
+			return fmt.Errorf("secret %q target %q is missing from the plan", secret.Name, secret.Target)
+		}
+		binding, err := store.GetSecretBinding(ctx, plan.Application, plan.Environment, target.SSHAlias, secret.Service, secret.Name)
+		if err != nil || binding.Version != secret.Version || binding.Reference != secret.ReferenceDigest {
+			return fmt.Errorf("secret %q for service %q changed or was revoked after planning", secret.Name, secret.Service)
+		}
+	}
+	return nil
+}
+
+func targetByID(plan application.ReleasePlan, id string) (application.ReleaseTarget, bool) {
+	for _, target := range plan.Targets {
+		if target.ID == id {
+			return target, true
+		}
+	}
+	return application.ReleaseTarget{}, false
 }
 
 func VerifyHostIdentities(ctx context.Context, store *state.Store, plan application.ReleasePlan) error {

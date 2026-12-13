@@ -25,11 +25,50 @@
     "commands": [
       {
         "command": "vpsPilot.refreshInventory",
-        "title": "VPS Pilot: Refresh Inventory"
+        "title": "Refresh",
+        "category": "VPS Pilot",
+        "icon": "$(refresh)"
       },
       {
         "command": "vpsPilot.openDeploymentWorkflow",
-        "title": "VPS Pilot: Plan and Approve Deployment"
+        "title": "Deploy…",
+        "category": "VPS Pilot",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "vpsPilot.importManifest",
+        "title": "Import Manifest…",
+        "category": "VPS Pilot",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "vpsPilot.openHostDashboard",
+        "title": "Open Host Dashboard",
+        "category": "VPS Pilot",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "vpsPilot.testHostConnection",
+        "title": "Test SSH Connection",
+        "category": "VPS Pilot",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "vpsPilot.provisionSecret",
+        "title": "Provision or Rotate Secret…",
+        "category": "VPS Pilot",
+        "icon": "$(key)"
+      },
+      {
+        "command": "vpsPilot.rotateSecret",
+        "title": "Rotate Secret…",
+        "category": "VPS Pilot",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "vpsPilot.openRelease",
+        "title": "Open Release",
+        "category": "VPS Pilot"
       }
     ],
     "viewsContainers": {
@@ -45,7 +84,7 @@
       "vpsPilot": [
         {
           "id": "vpsPilot.inventory",
-          "name": "Inventory",
+          "name": "Infrastructure",
           "icon": "media/pilot-logo.png"
         }
       ]
@@ -65,11 +104,104 @@
           "description": "Path or executable name for the local VPS Pilot core."
         }
       }
+    },
+    "viewsWelcome": [
+      {
+        "view": "vpsPilot.inventory",
+        "when": "vpsPilot.empty",
+        "contents": "No hosts or applications yet.\n\n1. Add an SSH host in a terminal:\n`vps-pilot host add -alias <alias>`\n\n2. Import an application manifest:\n[Import Manifest…](command:vpsPilot.importManifest)\n\n[Refresh](command:vpsPilot.refreshInventory)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "vpsPilot.openDeploymentWorkflow",
+          "when": "view == vpsPilot.inventory",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vpsPilot.importManifest",
+          "when": "view == vpsPilot.inventory",
+          "group": "navigation@2"
+        },
+        {
+          "command": "vpsPilot.refreshInventory",
+          "when": "view == vpsPilot.inventory",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "vpsPilot.openHostDashboard",
+          "when": "view == vpsPilot.inventory && viewItem == host",
+          "group": "inline@1"
+        },
+        {
+          "command": "vpsPilot.testHostConnection",
+          "when": "view == vpsPilot.inventory && viewItem == host",
+          "group": "inline@2"
+        },
+        {
+          "command": "vpsPilot.openHostDashboard",
+          "when": "view == vpsPilot.inventory && viewItem == host",
+          "group": "1_host@1"
+        },
+        {
+          "command": "vpsPilot.testHostConnection",
+          "when": "view == vpsPilot.inventory && viewItem == host",
+          "group": "1_host@2"
+        },
+        {
+          "command": "vpsPilot.openDeploymentWorkflow",
+          "when": "view == vpsPilot.inventory && viewItem =~ /^(environment|application|service|folder\\.services)$/",
+          "group": "inline@1"
+        },
+        {
+          "command": "vpsPilot.openDeploymentWorkflow",
+          "when": "view == vpsPilot.inventory && viewItem =~ /^(environment|application|service|folder\\.(services|releases))$/",
+          "group": "1_deploy@1"
+        },
+        {
+          "command": "vpsPilot.provisionSecret",
+          "when": "view == vpsPilot.inventory && viewItem == secret.missing",
+          "group": "inline@1"
+        },
+        {
+          "command": "vpsPilot.rotateSecret",
+          "when": "view == vpsPilot.inventory && viewItem == secret.present",
+          "group": "inline@1"
+        },
+        {
+          "command": "vpsPilot.provisionSecret",
+          "when": "view == vpsPilot.inventory && viewItem == secret.missing",
+          "group": "1_secret@1"
+        },
+        {
+          "command": "vpsPilot.rotateSecret",
+          "when": "view == vpsPilot.inventory && viewItem == secret.present",
+          "group": "1_secret@1"
+        },
+        {
+          "command": "vpsPilot.openRelease",
+          "when": "view == vpsPilot.inventory && viewItem == release",
+          "group": "1_release@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "vpsPilot.openRelease",
+          "when": "false"
+        },
+        {
+          "command": "vpsPilot.rotateSecret",
+          "when": "false"
+        }
+      ]
     }
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "test": "tsc -p tsconfig.test.json && node --test .test-out/tests/serverConfiguration.test.js",
+    "test": "tsc -p tsconfig.test.json && node --test .test-out/tests/serverConfiguration.test.js .test-out/tests/coreProtocol.test.js",
     "vscode:prepublish": "npm run compile",
     "package": "npm run compile && npx @vscode/vsce package"
   },

@@ -74,7 +74,7 @@ func TestApprovalBindsStoredPlanAndActor(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planning.New(store).Create(ctx, "approval-test", "production", []string{"database"})
+	plan, err := planning.New(store).Create(ctx, "approval-test", "production", []string{"database"}, application.ReleaseOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestApprovalBindsStoredPlanAndActor(t *testing.T) {
 	if err := application.BindPreflight(&plan, []application.ComposePreflight{{
 		TargetID: "prod", Project: "prod", File: "/srv/apps/prod/compose.yaml",
 		ConfigDigest: "sha256:config", RuntimeDigest: "sha256:runtime",
-	}}); err != nil {
+	}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	planJSON, err := json.Marshal(plan)

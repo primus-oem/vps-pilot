@@ -97,3 +97,33 @@ func (s *Store) PreviousReleasePlan(ctx context.Context, applicationID, environm
 	}
 	return plan, nil
 }
+
+// ListReleasePlans returns the newest stored plans of one application, newest
+// first. An empty environment lists every environment.
+func (s *Store) ListReleasePlans(ctx context.Context, applicationID, environment string, limit int) ([]ReleasePlanSnapshot, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT plan_digest, core_digest, application_id, environment,
+		manifest_digest, plan_json, created_at FROM release_plans
+		WHERE application_id = ? AND (? = '' OR environment = ?)
+		ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+		applicationID, environment, environment, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list release plans: %w", err)
+	}
+	defer rows.Close()
+	var plans []ReleasePlanSnapshot
+	for rows.Next() {
+		var plan ReleasePlanSnapshot
+		if err := rows.Scan(&plan.Digest, &plan.CoreDigest, &plan.ApplicationID, &plan.Environment,
+			&plan.ManifestDigest, &plan.PlanJSON, &plan.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan release plan: %w", err)
+		}
+		plans = append(plans, plan)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list release plans: %w", err)
+	}
+	return plans, nil
+}

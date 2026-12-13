@@ -78,7 +78,7 @@ func TestReleasePlanBindsTargetsArtifactsAndConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := CreateReleasePlan(manifest, "staging", []string{"api"})
+	plan, err := CreateReleasePlan(manifest, "staging", []string{"api"}, ReleaseOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,14 +102,14 @@ func TestReleasePlanComparesAgainstPreviousPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := CreateReleasePlan(manifest, "staging", []string{"api"})
+	previous, err := CreateReleasePlan(manifest, "staging", []string{"api"}, ReleaseOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	service := manifest.Services["api"]
 	service.Image.Digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	manifest.Services["api"] = service
-	current, err := CreateReleasePlan(manifest, "staging", []string{"api"})
+	current, err := CreateReleasePlan(manifest, "staging", []string{"api"}, ReleaseOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestPolicyCanRequireHealthChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest.Policies = map[string]Policy{"staging": {RequireHealth: true}}
-	if _, err := CreateReleasePlan(manifest, "staging", []string{"api"}); err == nil {
+	if _, err := CreateReleasePlan(manifest, "staging", []string{"api"}, ReleaseOverrides{}); err == nil {
 		t.Fatal("expected policy to reject missing health checks")
 	}
 }
@@ -147,13 +147,13 @@ func TestReleasePlanRejectsUnallowlistedRegistryAndPath(t *testing.T) {
 	service := manifest.Services["api"]
 	service.Deploy.File = "/srv/apps/outside/compose.yaml"
 	manifest.Services["api"] = service
-	if _, err := CreateReleasePlan(manifest, "staging", []string{"api"}); err == nil {
+	if _, err := CreateReleasePlan(manifest, "staging", []string{"api"}, ReleaseOverrides{}); err == nil {
 		t.Fatal("expected unsafe file path to be rejected")
 	}
 	service.Deploy.File = "/srv/apps/release/compose.yaml"
 	service.Image.Registry = "evil.example.test/acme/api"
 	manifest.Services["api"] = service
-	if _, err := CreateReleasePlan(manifest, "staging", []string{"api"}); err == nil {
+	if _, err := CreateReleasePlan(manifest, "staging", []string{"api"}, ReleaseOverrides{}); err == nil {
 		t.Fatal("expected unallowlisted registry to be rejected")
 	}
 }

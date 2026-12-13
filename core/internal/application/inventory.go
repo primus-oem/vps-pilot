@@ -12,6 +12,7 @@ type Inventory struct {
 	Digest       string                 `json:"digest"`
 	Environments []InventoryEnvironment `json:"environments"`
 	Services     []InventoryService     `json:"services"`
+	HostAliases  map[string]string      `json:"host_aliases,omitempty"`
 }
 
 type InventoryEnvironment struct {
@@ -29,6 +30,8 @@ type InventoryService struct {
 	ComposeService string                   `json:"compose_service"`
 	Dependencies   []string                 `json:"dependencies"`
 	Secrets        []InventorySecretBinding `json:"secret_bindings"`
+	Stateful       bool                     `json:"stateful"`
+	Managed        bool                     `json:"managed"`
 }
 
 type InventorySecretBinding struct {
@@ -51,6 +54,10 @@ func BuildInventory(manifest *Manifest, digest string) (Inventory, error) {
 		Digest:       digest,
 		Environments: make([]InventoryEnvironment, 0, len(manifest.Environments)),
 		Services:     make([]InventoryService, 0, len(order)),
+		HostAliases:  make(map[string]string, len(manifest.Hosts)),
+	}
+	for name, host := range manifest.Hosts {
+		inventory.HostAliases[name] = host.SSHAlias
 	}
 	environmentNames := make([]string, 0, len(manifest.Environments))
 	for name := range manifest.Environments {
@@ -94,6 +101,7 @@ func BuildInventory(manifest *Manifest, digest string) (Inventory, error) {
 			Name: name, Role: service.Role, Repository: repository, Hosts: hosts,
 			ComposeProject: service.Deploy.Project, ComposeService: service.Deploy.Service,
 			Dependencies: dependencies, Secrets: bindings,
+			Stateful: service.Stateful, Managed: service.Managed,
 		})
 	}
 	return inventory, nil

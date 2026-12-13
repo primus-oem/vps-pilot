@@ -31,6 +31,9 @@ func ApprovePlan(ctx context.Context, store *state.Store, digest, actor string) 
 	if err := planning.VerifyHostIdentities(ctx, store, plan); err != nil {
 		return err
 	}
+	if err := planning.VerifySecretBindings(ctx, store, plan); err != nil {
+		return err
+	}
 	targetDigest, scopeDigest, err := planBinding(plan, actor)
 	if err != nil {
 		return err
@@ -119,11 +122,13 @@ func planBinding(plan application.ReleasePlan, actor string) (string, string, er
 		return "", "", err
 	}
 	scopeDigest, err := digestJSON(struct {
-		Application string                  `json:"application"`
-		Environment string                  `json:"environment"`
-		Selected    []string                `json:"selected"`
-		Risk        application.RiskSummary `json:"risk"`
-	}{plan.Application, plan.Environment, plan.Selected, plan.Risk})
+		Application string                        `json:"application"`
+		Environment string                        `json:"environment"`
+		Selected    []string                      `json:"selected"`
+		Risk        application.RiskSummary       `json:"risk"`
+		Secrets     []application.ReleaseSecret   `json:"secrets,omitempty"`
+		Overrides   *application.ReleaseOverrides `json:"overrides,omitempty"`
+	}{plan.Application, plan.Environment, plan.Selected, plan.Risk, plan.Secrets, plan.Overrides})
 	if err != nil {
 		return "", "", err
 	}

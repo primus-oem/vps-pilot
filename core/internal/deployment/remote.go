@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+	"github.com/primus-oem/vps-pilot/core/internal/secrets"
 	"github.com/primus-oem/vps-pilot/core/internal/state"
 	sshtransport "github.com/primus-oem/vps-pilot/core/internal/transport/ssh"
 	"golang.org/x/crypto/ssh"
@@ -22,7 +23,16 @@ type Remote interface {
 	CheckComposeFile(context.Context, state.Host, string, string) error
 	ComposeConfig(context.Context, state.Host, string, string) ([]byte, error)
 	ComposeStatus(context.Context, state.Host, string, string) ([]byte, error)
-	ComposeUp(context.Context, state.Host, string, string, string) error
+	ComposeUp(ctx context.Context, host state.Host, project, composeFile, service string, waitSeconds int) error
+	SecretFileStatus(ctx context.Context, host state.Host, secretPath string) (SecretFileInfo, error)
+}
+
+// SecretFileInfo is metadata about a remote secret file; contents are never read.
+type SecretFileInfo struct {
+	Regular bool
+	Mode    uint32
+	Size    int64
+	ModTime int64
 }
 
 type SSHRemote struct {
@@ -73,11 +83,45 @@ func (r *SSHRemote) ComposeStatus(ctx context.Context, host state.Host, project,
 	return r.run(ctx, host, composeBase(project, composeFile)+" ps --format json")
 }
 
-func (r *SSHRemote) ComposeUp(ctx context.Context, host state.Host, project, composeFile, service string) error {
+func (r *SSHRemote) ComposeUp(ctx context.Context, host state.Host, project, composeFile, service string, waitSeconds int) error {
+	if waitSeconds < 10 || waitSeconds > 600 {
+		return errors.New("Compose wait timeout must be between 10 and 600 seconds")
+	}
 	output, err := r.run(ctx, host, composeBase(project, composeFile)+
-		" up --detach --no-deps --pull always --wait --wait-timeout 60 "+shellQuote(service))
+		fmt.Sprintf(" up --detach --no-deps --pull always --wait --wait-timeout %d ", waitSeconds)+shellQuote(service))
 	clear(output)
 	return err
+}
+
+func (r *SSHRemote) SecretFileStatus(ctx context.Context, host state.Host, secretPath string) (SecretFileInfo, error) {
+	if !secrets.IsManagedSecretPath(secretPath) {
+		return SecretFileInfo{}, errors.New("secret path is outside the managed secret root")
+	}
+	client, err := r.connect(ctx, host)
+	if err != nil {
+		return SecretFileInfo{}, err
+	}
+	sftpClient, err := sftp.NewClient(client)
+	if err != nil {
+		return SecretFileInfo{}, errors.New("open SFTP secret inspection session")
+	}
+	defer sftpClient.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = sftpClient.Close() })
+	defer stopCancel()
+	info, err := sftpClient.Lstat(secretPath)
+	if err != nil {
+		return SecretFileInfo{}, errors.New("secret file is missing")
+	}
+	resolved, err := sftpClient.RealPath(secretPath)
+	if err != nil || resolved != secretPath {
+		return SecretFileInfo{}, errors.New("secret file path contains a symbolic link")
+	}
+	return SecretFileInfo{
+		Regular: info.Mode().IsRegular(),
+		Mode:    uint32(info.Mode().Perm()),
+		Size:    info.Size(),
+		ModTime: info.ModTime().Unix(),
+	}, nil
 }
 
 func (r *SSHRemote) run(ctx context.Context, host state.Host, command string) ([]byte, error) {

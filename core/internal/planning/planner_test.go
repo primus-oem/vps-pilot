@@ -78,7 +78,7 @@ func TestPlannerPersistsAndComparesImmutablePlans(t *testing.T) {
 	}
 	saveManifest(plannerManifest)
 	planner := New(store)
-	first, err := planner.Create(ctx, "planner-test", "staging", []string{"api"})
+	first, err := planner.Create(ctx, "planner-test", "staging", []string{"api"}, application.ReleaseOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,14 +88,14 @@ func TestPlannerPersistsAndComparesImmutablePlans(t *testing.T) {
 
 	updated := strings.Replace(plannerManifest, "sha256:aaaaaaaa", "sha256:bbbbbbbb", 1)
 	saveManifest(updated)
-	second, err := planner.Create(ctx, "planner-test", "staging", []string{"api"})
+	second, err := planner.Create(ctx, "planner-test", "staging", []string{"api"}, application.ReleaseOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if second.Diff.Status != "changed" || second.Diff.BaselineDigest != first.Digest {
 		t.Fatalf("expected diff against first immutable plan, got %#v", second.Diff)
 	}
-	repeated, err := planner.Create(ctx, "planner-test", "staging", []string{"api"})
+	repeated, err := planner.Create(ctx, "planner-test", "staging", []string{"api"}, application.ReleaseOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}

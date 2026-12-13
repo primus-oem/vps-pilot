@@ -24,6 +24,7 @@ func RefreshDigest(plan *ReleasePlan) error {
 func ComparisonFingerprint(plan ReleasePlan) (string, error) {
 	plan.Diff = ReleaseDiff{}
 	plan.Preflight = nil
+	plan.Impact = nil
 	plan.Digest = ""
 	plan.Risk = comparisonRisk(plan.Risk)
 	encoded, err := json.Marshal(plan)
@@ -33,7 +34,7 @@ func ComparisonFingerprint(plan ReleasePlan) (string, error) {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)), nil
 }
 
-func BindPreflight(plan *ReleasePlan, evidence []ComposePreflight) error {
+func BindPreflight(plan *ReleasePlan, evidence []ComposePreflight, impact []ServiceImpact) error {
 	if plan == nil || len(evidence) == 0 {
 		return errors.New("release plan and preflight evidence are required")
 	}
@@ -47,6 +48,16 @@ func BindPreflight(plan *ReleasePlan, evidence []ComposePreflight) error {
 		}
 		return plan.Preflight[i].File < plan.Preflight[j].File
 	})
+	plan.Impact = nil
+	if len(impact) > 0 {
+		plan.Impact = append([]ServiceImpact(nil), impact...)
+		sort.Slice(plan.Impact, func(i, j int) bool {
+			if plan.Impact[i].Service != plan.Impact[j].Service {
+				return plan.Impact[i].Service < plan.Impact[j].Service
+			}
+			return plan.Impact[i].Target < plan.Impact[j].Target
+		})
+	}
 	plan.Risk = comparisonRisk(plan.Risk)
 	return RefreshDigest(plan)
 }

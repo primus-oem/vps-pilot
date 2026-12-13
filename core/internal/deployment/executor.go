@@ -90,7 +90,11 @@ func (e *Executor) Execute(ctx context.Context, digest, actor string) (result De
 	}()
 	refresh := func() error { return e.refreshLocks(ctx, locks, holder, plan.Digest) }
 
-	currentEvidence, err := e.inspectPlan(ctx, plan, refresh)
+	if err := planning.VerifySecretBindings(ctx, e.store, plan); err != nil {
+		_ = e.recordWithCorrelation(ctx, plan, actor, correlationID, "deployment.secrets.changed", "denied", "{}")
+		return result, err
+	}
+	currentEvidence, _, err := e.inspectPlan(ctx, plan, refresh)
 	if err != nil {
 		_ = e.recordWithCorrelation(ctx, plan, actor, correlationID, "deployment.preflight.failed", "denied", "{}")
 		return result, err
@@ -132,10 +136,13 @@ func (e *Executor) Execute(ctx context.Context, digest, actor string) (result De
 			if err = e.verifyCurrentConfig(ctx, plan, service, target, host); err != nil {
 				return e.failExecution(ctx, plan, actor, correlationID, result, err)
 			}
+			overrides := plan.Overrides.ServiceOverrides(service.Name)
 			metadata, marshalErr := json.Marshal(struct {
-				Service string `json:"service"`
-				Target  string `json:"target"`
-			}{service.Name, target.ID})
+				Service   string   `json:"service"`
+				Target    string   `json:"target"`
+				Overrides []string `json:"overrides"`
+				Secrets   int      `json:"secrets"`
+			}{service.Name, target.ID, overrides, len(service.SecretNames)})
 			if marshalErr != nil {
 				err = fmt.Errorf("encode deployment event: %w", marshalErr)
 				return e.failExecution(ctx, plan, actor, correlationID, result, err)
@@ -144,7 +151,11 @@ func (e *Executor) Execute(ctx context.Context, digest, actor string) (result De
 				return result, err
 			}
 			result.Attempted = append(result.Attempted, service.Name+"@"+target.ID)
-			if err = e.remote.ComposeUp(ctx, host, service.ComposeProject, service.ComposeFile, service.ComposeService); err != nil {
+			waitSeconds := 60
+			if service.Stateful || service.Managed {
+				waitSeconds = 180
+			}
+			if err = e.remote.ComposeUp(ctx, host, service.ComposeProject, service.ComposeFile, service.ComposeService, waitSeconds); err != nil {
 				_ = e.recordWithCorrelation(ctx, plan, actor, correlationID, "compose.up.failed", "error", string(metadata))
 				return e.failExecution(ctx, plan, actor, correlationID, result, errors.New("typed Compose operation failed"))
 			}

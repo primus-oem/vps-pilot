@@ -12,6 +12,7 @@ import (
 	"github.com/primus-oem/vps-pilot/core/internal/deployment"
 	"github.com/primus-oem/vps-pilot/core/internal/inventory"
 	"github.com/primus-oem/vps-pilot/core/internal/planning"
+	"github.com/primus-oem/vps-pilot/core/internal/releasestatus"
 	"github.com/primus-oem/vps-pilot/core/internal/state"
 	sshtransport "github.com/primus-oem/vps-pilot/core/internal/transport/ssh"
 )
@@ -66,7 +67,7 @@ func Run(ctx context.Context, version string, store *state.Store) error {
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "plan_application_release",
-		Description: "Builds an immutable, digest-bound release plan; it does not execute changes.",
+		Description: "Builds an immutable, digest-bound release plan; it does not execute changes. Optional overrides (stateful services with a backup reference, bind mounts, published ports) raise the plan to critical risk and require the operator's high-risk approval in a local terminal.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, input releasePlanInput) (*mcp.CallToolResult, application.ReleasePlan, error) {
 		return createApplicationReleasePlan(ctx, req, input, store)
 	})
@@ -78,7 +79,7 @@ func Run(ctx context.Context, version string, store *state.Store) error {
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "execute_approved_plan",
-		Description: "Executes only a locally approved, digest-bound stateless Compose plan after remote revalidation.",
+		Description: "Executes only a locally approved, digest-bound Compose plan after remote revalidation of configuration, secret files and host identity.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, input releaseDigestInput) (*mcp.CallToolResult, deploymentOutput, error) {
 		return executeApprovedPlan(ctx, req, input, store)
 	})
@@ -88,13 +89,31 @@ func Run(ctx context.Context, version string, store *state.Store) error {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, input releaseDigestInput) (*mcp.CallToolResult, reconcileOutput, error) {
 		return reconcileApplicationRelease(ctx, req, input, store)
 	})
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "release_status",
+		Description: "Reports approval state and journaled progress for a stored release plan. Approval itself happens only in the operator's local terminal.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, input releaseDigestInput) (*mcp.CallToolResult, releaseStatusOutput, error) {
+		return getReleaseStatus(ctx, req, input, store)
+	})
 	return server.Run(ctx, &mcp.StdioTransport{})
+}
+
+func getReleaseStatus(ctx context.Context, _ *mcp.CallToolRequest, input releaseDigestInput, store *state.Store) (*mcp.CallToolResult, releaseStatusOutput, error) {
+	status, err := releasestatus.Load(ctx, store, input.Digest)
+	if err != nil {
+		return nil, releaseStatusOutput{Status: "error", Error: sanitizeSSHError(err.Error())}, nil
+	}
+	return nil, releaseStatusOutput{Status: "ok", Release: status}, nil
 }
 
 func policyCapabilities(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, capabilitiesOutput, error) {
 	return nil, capabilitiesOutput{
-		Status:           "ok",
-		Capabilities:     []string{"release.plan", "release.preflight", "compose.deploy.approved_stateless"},
+		Status: "ok",
+		Capabilities: []string{
+			"release.plan", "release.preflight", "release.status",
+			"compose.deploy.approved_stateless", "compose.deploy.approved_override",
+			"secrets.file_bindings",
+		},
 		MutationsEnabled: true,
 	}, nil
 }
@@ -235,7 +254,10 @@ func listSecretBindings(ctx context.Context, _ *mcp.CallToolRequest, input secre
 }
 
 func createApplicationReleasePlan(ctx context.Context, _ *mcp.CallToolRequest, input releasePlanInput, store *state.Store) (*mcp.CallToolResult, application.ReleasePlan, error) {
-	plan, err := planning.New(store).Create(ctx, input.ID, input.Environment, input.Services)
+	plan, err := planning.New(store).Create(ctx, input.ID, input.Environment, input.Services, application.ReleaseOverrides{
+		StatefulServices: input.AllowStateful, BindMountServices: input.AllowBindMounts,
+		PublishedPortServices: input.AllowPublishedPorts, BackupReference: input.BackupReference,
+	})
 	if err != nil {
 		return nil, application.ReleasePlan{}, err
 	}

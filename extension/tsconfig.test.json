@@ -15,9 +15,7 @@
     ]
   },
   "include": [
-    "src/serverConfiguration.ts",
-    "src/inventoryView.ts",
-    "src/deploymentView.ts",
+    "src/**/*.ts",
     "tests/**/*.ts"
   ]
 }

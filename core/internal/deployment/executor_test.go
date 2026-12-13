@@ -76,6 +76,16 @@ type fakeRemote struct {
 	configCalls int
 	statusCalls int
 	checkCalls  int
+	upWaits     []int
+	secretFiles map[string]SecretFileInfo
+}
+
+func (r *fakeRemote) SecretFileStatus(_ context.Context, _ state.Host, secretPath string) (SecretFileInfo, error) {
+	info, ok := r.secretFiles[secretPath]
+	if !ok {
+		return SecretFileInfo{}, errors.New("secret file is missing")
+	}
+	return info, nil
 }
 
 func (r *fakeRemote) CheckComposeFile(_ context.Context, _ state.Host, root, file string) error {
@@ -93,8 +103,9 @@ func (r *fakeRemote) ComposeStatus(context.Context, state.Host, string, string) 
 	return append([]byte(nil), r.status...), nil
 }
 
-func (r *fakeRemote) ComposeUp(_ context.Context, _ state.Host, _, _, service string) error {
+func (r *fakeRemote) ComposeUp(_ context.Context, _ state.Host, _, _, service string, waitSeconds int) error {
 	r.upCalls = append(r.upCalls, service)
+	r.upWaits = append(r.upWaits, waitSeconds)
 	return r.upError
 }
 
@@ -259,7 +270,7 @@ func setupExecutor(t *testing.T, composeConfig string) (*state.Store, *fakeRemot
 	}); err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planning.New(store).Create(ctx, "deploy-test", "staging", []string{"api"})
+	plan, err := planning.New(store).Create(ctx, "deploy-test", "staging", []string{"api"}, application.ReleaseOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path"
 	"regexp"
@@ -35,7 +37,7 @@ func (r ProvisionRequest) TargetPath() (string, error) {
 	if err := r.validate(); err != nil {
 		return "", err
 	}
-	return path.Join("/srv/vps-pilot/secrets", r.Project, r.Environment, r.Service, r.Name+"."+r.Version), nil
+	return path.Join(SecretRoot, r.Project, r.Environment, r.Service, r.Name+"."+r.Version), nil
 }
 
 type ProvisionReceipt struct {
@@ -64,9 +66,33 @@ func (b *SSHBroker) Provision(ctx context.Context, host state.Host, request Prov
 	if err := request.validate(); err != nil {
 		return receipt, err
 	}
-	if len(value) == 0 || len(value) > 1024*1024 {
+	if len(value) == 0 || len(value) > maxSecretSize {
 		return receipt, errors.New("secret value must contain 1 MiB or less")
 	}
+	fs, closeFS, err := b.open(ctx, host, "provisioning")
+	if err != nil {
+		return receipt, err
+	}
+	defer closeFS()
+	return provision(fs, request, value)
+}
+
+func (b *SSHBroker) Revoke(ctx context.Context, host state.Host, receipt ProvisionReceipt) error {
+	if receipt.TargetPath == "" || !path.IsAbs(receipt.TargetPath) || !safeSecretPath(receipt.TargetPath) {
+		return errors.New("invalid secret revoke target")
+	}
+	if b == nil || b.manager == nil {
+		return errors.New("secret broker is not configured")
+	}
+	fs, closeFS, err := b.open(ctx, host, "revocation")
+	if err != nil {
+		return err
+	}
+	defer closeFS()
+	return revoke(fs, receipt.TargetPath)
+}
+
+func (b *SSHBroker) open(ctx context.Context, host state.Host, purpose string) (remoteFS, func(), error) {
 	timeout := contextTimeout(host)
 	connectCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -76,33 +102,75 @@ func (b *SSHBroker) Provision(ctx context.Context, host state.Host, request Prov
 		Timeout: timeout,
 	})
 	if err != nil || client == nil {
-		return receipt, errors.New("strict SSH connection for secret provisioning failed")
+		return nil, nil, fmt.Errorf("strict SSH connection for secret %s failed", purpose)
 	}
 	sftpClient, err := sftp.NewClient(client)
 	if err != nil {
-		return receipt, errors.New("open SFTP session for secret provisioning failed")
+		return nil, nil, fmt.Errorf("open SFTP session for secret %s failed", purpose)
 	}
-	defer sftpClient.Close()
+	return sftpFS{client: sftpClient}, func() { _ = sftpClient.Close() }, nil
+}
 
+// SecretRoot is the only remote directory tree the broker writes to.
+const SecretRoot = "/srv/vps-pilot/secrets"
+
+const maxSecretSize = 1024 * 1024
+
+// remoteFS is the minimal SFTP surface the broker needs. It lets the
+// provisioning protocol be tested without a remote host.
+type remoteFS interface {
+	Lstat(string) (os.FileInfo, error)
+	Mkdir(string) error
+	Chmod(string, os.FileMode) error
+	CreateExclusive(string) (remoteFile, error)
+	Rename(string, string) error
+	Remove(string) error
+}
+
+type remoteFile interface {
+	io.Writer
+	Chmod(os.FileMode) error
+	Close() error
+}
+
+type sftpFS struct {
+	client *sftp.Client
+}
+
+func (f sftpFS) Lstat(name string) (os.FileInfo, error)    { return f.client.Lstat(name) }
+func (f sftpFS) Mkdir(name string) error                   { return f.client.Mkdir(name) }
+func (f sftpFS) Chmod(name string, mode os.FileMode) error { return f.client.Chmod(name, mode) }
+func (f sftpFS) Rename(oldName, newName string) error      { return f.client.Rename(oldName, newName) }
+func (f sftpFS) Remove(name string) error                  { return f.client.Remove(name) }
+func (f sftpFS) CreateExclusive(name string) (remoteFile, error) {
+	return f.client.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+}
+
+func provision(fs remoteFS, request ProvisionRequest, value []byte) (ProvisionReceipt, error) {
 	target, err := request.TargetPath()
 	if err != nil {
-		return receipt, err
+		return ProvisionReceipt{}, err
 	}
 	root := path.Dir(target)
-	if err := ensurePrivateDirectoryTree(sftpClient, root); err != nil {
-		return receipt, err
+	if err := ensurePrivateDirectoryTree(fs, root); err != nil {
+		return ProvisionReceipt{}, err
+	}
+	if _, err := fs.Lstat(target); err == nil {
+		return ProvisionReceipt{}, errors.New("secret version already exists; rotate to a new version")
+	} else if !os.IsNotExist(err) {
+		return ProvisionReceipt{}, errors.New("inspect existing secret version failed")
 	}
 	random := make([]byte, 16)
 	if _, err := rand.Read(random); err != nil {
 		clear(random)
-		return receipt, errors.New("generate secret staging name failed")
+		return ProvisionReceipt{}, errors.New("generate secret staging name failed")
 	}
 	suffix := hex.EncodeToString(random)
 	clear(random)
 	temp := path.Join(root, ".secret-"+suffix)
-	file, err := sftpClient.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	file, err := fs.CreateExclusive(temp)
 	if err != nil {
-		return receipt, errors.New("create secret staging file failed")
+		return ProvisionReceipt{}, errors.New("create secret staging file failed")
 	}
 	var closeOnce sync.Once
 	closeFile := func() error {
@@ -112,71 +180,64 @@ func (b *SSHBroker) Provision(ctx context.Context, host state.Host, request Prov
 	}
 	if err := file.Chmod(0600); err != nil {
 		_ = closeFile()
-		_ = sftpClient.Remove(temp)
-		return receipt, errors.New("restrict secret staging file permissions failed")
+		_ = fs.Remove(temp)
+		return ProvisionReceipt{}, errors.New("restrict secret staging file permissions failed")
 	}
 	written, err := file.Write(value)
-	expected := len(value)
-	if err == nil && written != expected {
+	if err == nil && written != len(value) {
 		err = errors.New("incomplete secret write")
 	}
 	if closeErr := closeFile(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		_ = sftpClient.Remove(temp)
-		return receipt, errors.New("write secret staging file failed")
+		_ = fs.Remove(temp)
+		return ProvisionReceipt{}, errors.New("write secret staging file failed")
 	}
-	if _, err := sftpClient.Lstat(target); err == nil {
-		_ = sftpClient.Remove(temp)
-		return receipt, errors.New("secret version already exists")
-	} else if !os.IsNotExist(err) {
-		_ = sftpClient.Remove(temp)
-		return receipt, errors.New("inspect existing secret version failed")
+	// SFTP rename does not replace an existing file, so a concurrent writer of
+	// the same version cannot be silently overwritten.
+	if err := fs.Rename(temp, target); err != nil {
+		_ = fs.Remove(temp)
+		return ProvisionReceipt{}, errors.New("activate secret file failed")
 	}
-	if err := sftpClient.Rename(temp, target); err != nil {
-		_ = sftpClient.Remove(temp)
-		return receipt, errors.New("activate secret file failed")
-	}
-	info, err := sftpClient.Lstat(target)
+	info, err := fs.Lstat(target)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return receipt, errors.New("verify secret target failed")
+		return ProvisionReceipt{}, errors.New("verify secret target failed")
 	}
 	return ProvisionReceipt{
 		TargetPath: target,
 		OwnerMode:  "0600",
 		Version:    request.Version,
-		Digest:     "sha256:" + hex.EncodeToString(pathDigest([]byte(target))),
+		Digest:     ReferenceDigest(target),
 	}, nil
 }
 
-func (b *SSHBroker) Revoke(ctx context.Context, host state.Host, receipt ProvisionReceipt) error {
-	if receipt.TargetPath == "" || !path.IsAbs(receipt.TargetPath) || !safeSecretPath(receipt.TargetPath) {
-		return errors.New("invalid secret revoke target")
-	}
-	timeout := contextTimeout(host)
-	connectCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	client, err := b.manager.Connect(connectCtx, sshtransport.Config{
-		Alias: host.SSHAlias, Host: host.Host, Port: host.Port, User: host.User,
-		IdentityFiles: []string{host.IdentityFile}, KnownHostsFile: host.KnownHostsFile, Timeout: timeout,
-	})
-	if err != nil {
-		return errors.New("strict SSH connection for secret revocation failed")
-	}
-	sftpClient, err := sftp.NewClient(client)
-	if err != nil {
-		return errors.New("open SFTP session for secret revocation failed")
-	}
-	defer sftpClient.Close()
-	info, err := sftpClient.Lstat(receipt.TargetPath)
+func revoke(fs remoteFS, target string) error {
+	info, err := fs.Lstat(target)
 	if err != nil || !info.Mode().IsRegular() {
 		return errors.New("secret revoke target is not a regular file")
 	}
-	if err := sftpClient.Remove(receipt.TargetPath); err != nil {
+	if err := fs.Remove(target); err != nil {
 		return errors.New("remove secret file failed")
 	}
 	return nil
+}
+
+// TargetPathFor returns the managed remote path of one secret version.
+func TargetPathFor(application, environment, service, name, version string) (string, error) {
+	return ProvisionRequest{
+		Project: application, Environment: environment, Service: service, Name: name, Version: version,
+	}.TargetPath()
+}
+
+// ReferenceDigest is the metadata-only identifier recorded for a secret file.
+func ReferenceDigest(target string) string {
+	return "sha256:" + hex.EncodeToString(pathDigest([]byte(target)))
+}
+
+// IsManagedSecretPath reports whether value is a canonical broker path.
+func IsManagedSecretPath(value string) bool {
+	return safeSecretPath(value)
 }
 
 func (r ProvisionRequest) validate() error {
@@ -191,7 +252,7 @@ func (r ProvisionRequest) validate() error {
 	return nil
 }
 
-func ensurePrivateDirectoryTree(client *sftp.Client, target string) error {
+func ensurePrivateDirectoryTree(client remoteFS, target string) error {
 	current := "/"
 	for _, segment := range strings.Split(strings.TrimPrefix(target, "/"), "/") {
 		current = path.Join(current, segment)

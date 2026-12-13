@@ -9,10 +9,25 @@ import (
 	"sort"
 
 	"github.com/primus-oem/vps-pilot/core/internal/application"
+	"github.com/primus-oem/vps-pilot/core/internal/state"
 )
 
 type composeConfig struct {
 	Services map[string]composeConfigService `json:"services"`
+	Secrets  map[string]composeTopSecret     `json:"secrets"`
+}
+
+type composeTopSecret struct {
+	File        string          `json:"file"`
+	Environment string          `json:"environment"`
+	External    json.RawMessage `json:"external"`
+}
+
+type composeVolume struct {
+	Type     string `json:"type"`
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"read_only"`
 }
 
 type composeConfigService struct {
@@ -24,9 +39,7 @@ type composeConfigService struct {
 	IPC         string            `json:"ipc"`
 	CapAdd      []string          `json:"cap_add"`
 	Devices     []json.RawMessage `json:"devices"`
-	Volumes     []struct {
-		Type string `json:"type"`
-	} `json:"volumes"`
+	Volumes     []composeVolume   `json:"volumes"`
 	Ports       []json.RawMessage `json:"ports"`
 	Secrets     []json.RawMessage `json:"secrets"`
 	Healthcheck json.RawMessage   `json:"healthcheck"`
@@ -47,11 +60,12 @@ type composeGroup struct {
 	services []application.ReleaseService
 }
 
-func (e *Executor) inspectPlan(ctx context.Context, plan application.ReleasePlan, beforeCommand func() error) ([]application.ComposePreflight, error) {
+func (e *Executor) inspectPlan(ctx context.Context, plan application.ReleasePlan, beforeCommand func() error) ([]application.ComposePreflight, []application.ServiceImpact, error) {
 	groups := groupsFor(plan)
 	if len(groups) == 0 {
-		return nil, errors.New("release plan contains no Compose targets")
+		return nil, nil, errors.New("release plan contains no Compose targets")
 	}
+	impacts := []application.ServiceImpact{}
 	selected := make(map[string]bool, len(plan.Selected))
 	for _, name := range plan.Selected {
 		selected[name] = true
@@ -60,66 +74,76 @@ func (e *Executor) inspectPlan(ctx context.Context, plan application.ReleasePlan
 	for _, group := range groups {
 		host, err := e.store.GetHost(ctx, group.target.SSHAlias)
 		if err != nil {
-			return nil, errors.New("configured SSH target is unavailable")
+			return nil, nil, errors.New("configured SSH target is unavailable")
 		}
 		if err := validateRemoteTarget(group.target.AllowedRoot, group.file); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if beforeCommand != nil {
 			if err := beforeCommand(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := e.remote.CheckComposeFile(ctx, host, group.target.AllowedRoot, group.file); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if beforeCommand != nil {
 			if err := beforeCommand(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		configData, err := e.remote.ComposeConfig(ctx, host, group.project, group.file)
 		if err != nil {
-			return nil, errors.New("remote Compose configuration preflight failed")
+			return nil, nil, errors.New("remote Compose configuration preflight failed")
 		}
 		configDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(configData))
 		config, err := decodeComposeConfig(configData)
 		clear(configData)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if err := validateComposeConfig(config, group.services, selected); err != nil {
+		rules, err := rulesFor(plan, group.target.ID)
+		if err != nil {
 			clearComposeConfig(&config)
-			return nil, err
+			return nil, nil, err
 		}
+		groupImpacts, err := validateComposeConfig(config, group.services, selected, group.target.ID, rules)
 		clearComposeConfig(&config)
+		if err != nil {
+			return nil, nil, err
+		}
+		impacts = append(impacts, groupImpacts...)
+		secretsDigest, err := e.inspectSecretFiles(ctx, host, rules, group, selected, beforeCommand)
+		if err != nil {
+			return nil, nil, err
+		}
 		if beforeCommand != nil {
 			if err := beforeCommand(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		statusData, err := e.remote.ComposeStatus(ctx, host, group.project, group.file)
 		if err != nil {
-			return nil, errors.New("remote Compose service status is unavailable")
+			return nil, nil, errors.New("remote Compose service status is unavailable")
 		}
 		statuses, err := parseComposeStatus(statusData)
 		clear(statusData)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := validateDependenciesReady(group.services, selected, statuses); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		runtimeDigest, err := composeRuntimeDigest(statuses)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		evidence = append(evidence, application.ComposePreflight{
 			TargetID: group.target.ID, Project: group.project, File: group.file,
-			ConfigDigest: configDigest, RuntimeDigest: runtimeDigest,
+			ConfigDigest: configDigest, RuntimeDigest: runtimeDigest, SecretsDigest: secretsDigest,
 		})
 	}
-	return evidence, nil
+	return evidence, impacts, nil
 }
 
 func groupsFor(plan application.ReleasePlan) []composeGroup {
@@ -148,4 +172,45 @@ func groupsFor(plan application.ReleasePlan) []composeGroup {
 		result = append(result, *groups[key])
 	}
 	return result
+}
+
+// inspectSecretFiles verifies every secret file bound for the group's selected
+// services and returns a digest of their metadata (never their contents).
+func (e *Executor) inspectSecretFiles(ctx context.Context, host state.Host, rules serviceRules, group composeGroup, selected map[string]bool, beforeCommand func() error) (string, error) {
+	type secretEvidence struct {
+		Path    string `json:"path"`
+		Mode    string `json:"mode"`
+		Size    int64  `json:"size"`
+		ModTime int64  `json:"mod_time"`
+	}
+	var items []secretEvidence
+	for _, service := range group.services {
+		if !selected[service.Name] {
+			continue
+		}
+		for file, label := range rules.secretPaths[service.Name] {
+			if beforeCommand != nil {
+				if err := beforeCommand(); err != nil {
+					return "", err
+				}
+			}
+			info, err := e.remote.SecretFileStatus(ctx, host, file)
+			if err != nil {
+				return "", fmt.Errorf("secret %s for service %q is not present on its target: %w", label, service.Name, err)
+			}
+			if !info.Regular || info.Mode&0077 != 0 {
+				return "", fmt.Errorf("secret %s for service %q must be a private regular file", label, service.Name)
+			}
+			items = append(items, secretEvidence{Path: file, Mode: fmt.Sprintf("%04o", info.Mode), Size: info.Size, ModTime: info.ModTime})
+		}
+	}
+	if len(items) == 0 {
+		return "", nil
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize secret evidence: %w", err)
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)), nil
 }

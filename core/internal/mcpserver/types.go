@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"github.com/primus-oem/vps-pilot/core/internal/application"
 	"github.com/primus-oem/vps-pilot/core/internal/inventory"
+	"github.com/primus-oem/vps-pilot/core/internal/releasestatus"
 )
 
 type capabilitiesOutput struct {
@@ -87,9 +88,19 @@ type applicationInput struct {
 }
 
 type releasePlanInput struct {
-	ID          string   `json:"id"`
-	Environment string   `json:"environment"`
-	Services    []string `json:"services"`
+	ID                  string   `json:"id"`
+	Environment         string   `json:"environment"`
+	Services            []string `json:"services"`
+	AllowStateful       []string `json:"allow_stateful,omitempty" jsonschema:"selected stateful services to deploy under an explicit high-risk override"`
+	AllowBindMounts     []string `json:"allow_bind_mounts,omitempty" jsonschema:"selected services allowed to keep non-protected host bind mounts"`
+	AllowPublishedPorts []string `json:"allow_published_ports,omitempty" jsonschema:"selected services allowed to publish host ports"`
+	BackupReference     string   `json:"backup_reference,omitempty" jsonschema:"operator backup identifier, required with allow_stateful"`
+}
+
+type releaseStatusOutput struct {
+	Status  string               `json:"status"`
+	Release releasestatus.Status `json:"release,omitempty"`
+	Error   string               `json:"error,omitempty"`
 }
 
 type releaseDigestInput struct {

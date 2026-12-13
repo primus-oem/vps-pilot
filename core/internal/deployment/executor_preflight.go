@@ -24,15 +24,18 @@ func (e *Executor) Preflight(ctx context.Context, digest, actor string) (applica
 	if err := planning.VerifyHostIdentities(ctx, e.store, plan); err != nil {
 		return application.ReleasePlan{}, err
 	}
+	if err := planning.VerifySecretBindings(ctx, e.store, plan); err != nil {
+		return application.ReleasePlan{}, err
+	}
 	if err := e.record(ctx, plan, actor, "deployment.preflight.started", "ok", "{}"); err != nil {
 		return application.ReleasePlan{}, err
 	}
-	evidence, err := e.inspectPlan(ctx, plan, nil)
+	evidence, impacts, err := e.inspectPlan(ctx, plan, nil)
 	if err != nil {
 		_ = e.record(ctx, plan, actor, "deployment.preflight.failed", "error", "{}")
 		return application.ReleasePlan{}, err
 	}
-	if err := application.BindPreflight(&plan, evidence); err != nil {
+	if err := application.BindPreflight(&plan, evidence, impacts); err != nil {
 		return application.ReleasePlan{}, err
 	}
 	coreDigest, err := application.ComparisonFingerprint(plan)
@@ -94,7 +97,11 @@ func (e *Executor) verifyCurrentConfig(ctx context.Context, plan application.Rel
 	for _, name := range plan.Selected {
 		selectedNames[name] = true
 	}
-	if err := validateComposeConfig(config, group, selectedNames); err != nil {
+	rules, err := rulesFor(plan, target.ID)
+	if err != nil {
+		return err
+	}
+	if _, err := validateComposeConfig(config, group, selectedNames, target.ID, rules); err != nil {
 		return err
 	}
 	evidence, ok := preflightFor(plan, target.ID, selected.ComposeProject, selected.ComposeFile)

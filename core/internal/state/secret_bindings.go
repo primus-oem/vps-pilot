@@ -113,3 +113,43 @@ func (s *Store) RevokeSecretBinding(ctx context.Context, applicationID, environm
 	}
 	return nil
 }
+
+// RevokeSecretBindingVersion marks one specific version revoked, including a
+// superseded version kept during a rotation compatibility window.
+func (s *Store) RevokeSecretBindingVersion(ctx context.Context, applicationID, environment, host, service, name, version string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE secret_binding_versions SET status = 'revoked', updated_at = CURRENT_TIMESTAMP
+		WHERE application_id = ? AND environment = ? AND host_alias = ? AND service_name = ? AND secret_name = ?
+		AND version = ? AND status IN ('present', 'superseded')`,
+		applicationID, environment, host, service, name, version)
+	if err != nil {
+		return fmt.Errorf("revoke secret binding version: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check secret binding revocation: %w", err)
+	}
+	if changed != 1 {
+		return errors.New("secret binding version not found or already revoked")
+	}
+	return nil
+}
+
+// GetSecretBindingVersion returns one version regardless of whether it is
+// current, so callers can tell present, superseded and revoked apart.
+func (s *Store) GetSecretBindingVersion(ctx context.Context, applicationID, environment, host, service, name, version string) (SecretBinding, error) {
+	var binding SecretBinding
+	err := s.db.QueryRowContext(ctx, `SELECT application_id, environment, host_alias, service_name, secret_name,
+		reference_digest, version, status, updated_at FROM secret_binding_versions
+		WHERE application_id = ? AND environment = ? AND host_alias = ? AND service_name = ? AND secret_name = ?
+		AND version = ?`,
+		applicationID, environment, host, service, name, version).Scan(
+		&binding.Application, &binding.Environment, &binding.Host, &binding.Service, &binding.Name,
+		&binding.Reference, &binding.Version, &binding.Status, &binding.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SecretBinding{}, errors.New("secret binding version not found")
+	}
+	if err != nil {
+		return SecretBinding{}, fmt.Errorf("get secret binding version: %w", err)
+	}
+	return binding, nil
+}

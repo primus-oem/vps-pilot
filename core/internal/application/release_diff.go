@@ -31,6 +31,12 @@ func CompareReleasePlans(previous, current ReleasePlan) ReleaseDiff {
 	}
 	diff.Changes = append(diff.Changes, compareServices(previous.Services, current.Services)...)
 	diff.Changes = append(diff.Changes, compareTargets(previous.Targets, current.Targets)...)
+	diff.Changes = append(diff.Changes, compareSecrets(previous.Secrets, current.Secrets)...)
+	if !reflect.DeepEqual(previous.Overrides, current.Overrides) {
+		diff.Changes = append(diff.Changes, ReleaseChange{
+			Resource: "policy_overrides", Action: "updated", Fields: []string{"overrides"},
+		})
+	}
 	sort.Slice(diff.Changes, func(i, j int) bool {
 		if diff.Changes[i].Resource != diff.Changes[j].Resource {
 			return diff.Changes[i].Resource < diff.Changes[j].Resource
@@ -145,4 +151,33 @@ func sameStrings(left, right []string) bool {
 		}
 	}
 	return true
+}
+
+func compareSecrets(previous, current []ReleaseSecret) []ReleaseChange {
+	key := func(secret ReleaseSecret) string {
+		return "secret:" + secret.Service + "/" + secret.Name + "@" + secret.Target
+	}
+	oldSecrets := make(map[string]ReleaseSecret, len(previous))
+	for _, secret := range previous {
+		oldSecrets[key(secret)] = secret
+	}
+	changes := make([]ReleaseChange, 0)
+	seen := make(map[string]bool, len(current))
+	for _, secret := range current {
+		resource := key(secret)
+		seen[resource] = true
+		old, ok := oldSecrets[resource]
+		switch {
+		case !ok:
+			changes = append(changes, ReleaseChange{Resource: resource, Action: "added"})
+		case old.Version != secret.Version || old.ReferenceDigest != secret.ReferenceDigest:
+			changes = append(changes, ReleaseChange{Resource: resource, Action: "rotated", Fields: []string{"version"}})
+		}
+	}
+	for resource := range oldSecrets {
+		if !seen[resource] {
+			changes = append(changes, ReleaseChange{Resource: resource, Action: "removed"})
+		}
+	}
+	return changes
 }

@@ -246,3 +246,36 @@ func validateEvent(event OperationEvent) error {
 	}
 	return nil
 }
+
+// ApprovalState summarizes the newest approval for a plan without exposing
+// approval identifiers: none, active, consumed or expired.
+type ApprovalState struct {
+	State     string `json:"state"`
+	Actor     string `json:"actor,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+}
+
+func (s *Store) GetApprovalState(ctx context.Context, planDigest string) (ApprovalState, error) {
+	var actor, expiresAt string
+	var consumed sql.NullString
+	var active bool
+	err := s.db.QueryRowContext(ctx, `SELECT actor, expires_at, consumed_at,
+		julianday(expires_at) > julianday('now') FROM approvals
+		WHERE plan_digest = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, planDigest).Scan(&actor, &expiresAt, &consumed, &active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ApprovalState{State: "none"}, nil
+	}
+	if err != nil {
+		return ApprovalState{}, fmt.Errorf("read approval state: %w", err)
+	}
+	state := ApprovalState{Actor: actor, ExpiresAt: expiresAt}
+	switch {
+	case consumed.Valid:
+		state.State = "consumed"
+	case active:
+		state.State = "active"
+	default:
+		state.State = "expired"
+	}
+	return state, nil
+}

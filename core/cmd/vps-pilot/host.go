@@ -30,6 +30,12 @@ func runHostCommand(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		if len(args) == 2 && args[1] == "-json" {
+			return printHostList(hosts)
+		}
+		if len(args) != 1 {
+			return fmt.Errorf("usage: vps-pilot host list [-json]")
+		}
 		for _, host := range hosts {
 			fmt.Printf("%s\t%s\t%s@%s:%d\n", host.ID, host.Environment, host.User, host.Host, host.Port)
 		}
@@ -119,4 +125,23 @@ func inspectHost(ctx context.Context, store *state.Store, operation string, args
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(health)
+}
+
+// printHostList prints host metadata for the editor. Identity and
+// known_hosts file paths are deliberately omitted.
+func printHostList(hosts []state.Host) error {
+	type hostView struct {
+		Alias       string `json:"alias"`
+		Environment string `json:"environment"`
+		User        string `json:"user"`
+		Host        string `json:"host"`
+		Port        int    `json:"port"`
+	}
+	output := make([]hostView, 0, len(hosts))
+	for _, host := range hosts {
+		output = append(output, hostView{Alias: host.SSHAlias, Environment: host.Environment, User: host.User, Host: host.Host, Port: host.Port})
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(output)
 }

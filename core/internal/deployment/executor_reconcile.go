@@ -26,7 +26,7 @@ func (e *Executor) Reconcile(ctx context.Context, digest, actor string) (Reconci
 	if err := e.recordWithCorrelation(ctx, plan, actor, correlationID, "deployment.reconcile.started", "ok", "{}"); err != nil {
 		return result, err
 	}
-	current, err := e.inspectPlan(ctx, plan, nil)
+	current, _, err := e.inspectPlan(ctx, plan, nil)
 	if err != nil {
 		result.Status = "error"
 		_ = e.recordWithCorrelation(ctx, plan, actor, correlationID, "deployment.reconcile.failed", "error", "{}")

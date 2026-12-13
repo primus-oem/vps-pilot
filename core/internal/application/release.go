@@ -17,6 +17,9 @@ type ReleasePlan struct {
 	Targets        []ReleaseTarget    `json:"targets"`
 	Services       []ReleaseService   `json:"services"`
 	Preflight      []ComposePreflight `json:"preflight"`
+	Secrets        []ReleaseSecret    `json:"secrets,omitempty"`
+	Overrides      *ReleaseOverrides  `json:"overrides,omitempty"`
+	Impact         []ServiceImpact    `json:"impact,omitempty"`
 	Risk           RiskSummary        `json:"risk"`
 	Diff           ReleaseDiff        `json:"diff"`
 	Digest         string             `json:"digest"`
@@ -52,6 +55,7 @@ type ComposePreflight struct {
 	File          string `json:"file"`
 	ConfigDigest  string `json:"config_digest"`
 	RuntimeDigest string `json:"runtime_digest"`
+	SecretsDigest string `json:"secrets_digest,omitempty"`
 }
 
 type ReleaseTarget struct {
@@ -77,7 +81,7 @@ type ReleaseService struct {
 	Dependencies   []string `json:"dependencies"`
 }
 
-func CreateReleasePlan(manifest *Manifest, environmentName string, selected []string) (ReleasePlan, error) {
+func CreateReleasePlan(manifest *Manifest, environmentName string, selected []string, requested ReleaseOverrides) (ReleasePlan, error) {
 	if err := Validate(manifest); err != nil {
 		return ReleasePlan{}, err
 	}
@@ -155,6 +159,10 @@ func CreateReleasePlan(manifest *Manifest, environmentName string, selected []st
 			return ReleasePlan{}, err
 		}
 	}
+	overrides, err := normalizeOverrides(manifest, selectedSet, requested)
+	if err != nil {
+		return ReleasePlan{}, err
+	}
 	order, err := TopologicalOrder(manifest)
 	if err != nil {
 		return ReleasePlan{}, err
@@ -170,7 +178,8 @@ func CreateReleasePlan(manifest *Manifest, environmentName string, selected []st
 			ApprovalRequired: true,
 			Findings:         []RiskFinding{},
 		},
-		Diff: ReleaseDiff{Status: "baseline_unavailable", Changes: []ReleaseChange{}},
+		Diff:      ReleaseDiff{Status: "baseline_unavailable", Changes: []ReleaseChange{}},
+		Overrides: overrides,
 	}
 	policy := manifest.Policies[environmentName]
 	for name := range selectedSet {
@@ -192,15 +201,20 @@ func CreateReleasePlan(manifest *Manifest, environmentName string, selected []st
 			plan.Risk.Findings = append(plan.Risk.Findings, RiskFinding{Code: "health_check_missing", Severity: "medium", Service: name})
 			raiseRisk(&plan.Risk, "medium")
 		}
-		if service.Stateful {
+		if service.Stateful && !overrides.Allows(OverrideStateful, name) {
 			plan.Risk.Findings = append(plan.Risk.Findings, RiskFinding{Code: "stateful_preflight_required", Severity: "high", Service: name})
 			plan.Risk.ApprovalRequired = true
 			raiseRisk(&plan.Risk, "high")
 		}
-		if len(service.Secrets) > 0 {
-			plan.Risk.Findings = append(plan.Risk.Findings, RiskFinding{Code: "secret_binding_unverified", Severity: "high", Service: name})
+		if len(service.Secrets) > 0 && selectedSet[name] {
+			plan.Risk.Findings = append(plan.Risk.Findings, RiskFinding{Code: "secret_file_binding", Severity: "high", Service: name})
 			plan.Risk.ApprovalRequired = true
 			raiseRisk(&plan.Risk, "high")
+		}
+		for _, kind := range overrides.ServiceOverrides(name) {
+			plan.Risk.Findings = append(plan.Risk.Findings, RiskFinding{Code: "policy_override_" + kind, Severity: "critical", Service: name})
+			plan.Risk.ApprovalRequired = true
+			raiseRisk(&plan.Risk, "critical")
 		}
 		imageRef := ""
 		if service.Image == nil && !service.Managed {
@@ -272,8 +286,10 @@ func CreateReleasePlan(manifest *Manifest, environmentName string, selected []st
 	return plan, nil
 }
 
+var riskRank = map[string]int{"low": 0, "medium": 1, "high": 2, "critical": 3}
+
 func raiseRisk(summary *RiskSummary, level string) {
-	if level == "high" || (level == "medium" && summary.Level == "low") {
+	if riskRank[level] > riskRank[summary.Level] {
 		summary.Level = level
 	}
 }

@@ -1,119 +1,386 @@
-import { execFile } from 'node:child_process';
 import * as vscode from 'vscode';
+import { execCore, runCore } from './coreClient';
+import {
+  clean,
+  isDigest,
+  isIdentifier,
+  isTerminalPhase,
+  parseApplicationList,
+  parseDeploymentInventory,
+  parsePlan,
+  parsePlanRequest,
+  parseReleaseList,
+  parseSecretBindings,
+  parseSecretRequest,
+  parseStatus,
+  planArgs,
+  secretArgs,
+} from './coreProtocol';
+import { webviewHtml, webviewOptions } from './webviewHtml';
 
-export function openDeploymentPanel(context: vscode.ExtensionContext, binaryPath: string): void {
+const PLAN_TIMEOUT = 30_000;
+const PREFLIGHT_TIMEOUT = 6 * 60_000;
+const DEPLOY_TIMEOUT = 45 * 60_000;
+const APPROVAL_WAIT = 10 * 60_000;
+
+export interface DeploymentContext {
+  application?: string;
+  environment?: string;
+  digest?: string;
+}
+
+export interface DeploymentDeps {
+  extensionUri: vscode.Uri;
+  binary: () => string;
+  /** Called after anything that changes local state (plans, approvals, secrets). */
+  onDidChangeState: () => void;
+}
+
+let current: { panel: vscode.WebviewPanel; controller: DeploymentController } | undefined;
+
+/**
+ * The deployment panel drives the core CLI. It never approves anything
+ * itself: approval and secret intake run in an integrated terminal, where the
+ * core reads the confirmation or the hidden secret value from a real TTY.
+ * There is one panel; opening it again focuses it on the given context.
+ */
+export function openDeploymentPanel(deps: DeploymentDeps, context: DeploymentContext = {}): void {
+  if (current) {
+    current.panel.reveal();
+    current.controller.focus(context);
+    return;
+  }
   const panel = vscode.window.createWebviewPanel(
-    'vpsPilotDeployment',
-    'VPS Pilot Deployment',
-    vscode.ViewColumn.One,
-    {
-      enableScripts: true,
-      retainContextWhenHidden: true,
-      localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'media')],
-    },
+    'vpsPilotDeployment', 'VPS Pilot: Deploy', vscode.ViewColumn.Active, webviewOptions(deps.extensionUri),
   );
-  panel.webview.html = htmlFor(panel.webview);
+  panel.iconPath = new vscode.ThemeIcon('rocket');
+  const controller = new DeploymentController(panel, deps, context);
+  current = { panel, controller };
+  panel.webview.html = webviewHtml(panel.webview, deps.extensionUri, 'VPS Pilot: Deploy', 'deployment.js');
+  panel.onDidDispose(() => {
+    controller.dispose();
+    current = undefined;
+  });
+}
 
-  panel.webview.onDidReceiveMessage(async (message: unknown) => {
+/** Opens a terminal that runs secret provisioning with hidden input. */
+export function openSecretTerminal(binaryPath: string, args: string[]): vscode.Terminal {
+  const terminal = vscode.window.createTerminal({
+    name: 'VPS Pilot: secret',
+    shellPath: binaryPath,
+    shellArgs: args,
+    isTransient: true,
+  });
+  terminal.show();
+  return terminal;
+}
+
+class DeploymentController {
+  private busy = false;
+  private pollTimer: NodeJS.Timeout | undefined;
+  private readonly disposables: vscode.Disposable[] = [];
+  private readonly terminals = new Map<vscode.Terminal, () => void>();
+
+  private ready = false;
+
+  constructor(private readonly panel: vscode.WebviewPanel, private readonly deps: DeploymentDeps, private pending: DeploymentContext) {
+    this.disposables.push(
+      panel.webview.onDidReceiveMessage((message: unknown) => { void this.handle(message); }),
+      vscode.window.onDidCloseTerminal((terminal) => {
+        const onClose = this.terminals.get(terminal);
+        if (onClose) {
+          this.terminals.delete(terminal);
+          onClose();
+        }
+      }),
+    );
+  }
+
+  private get binary(): string {
+    return this.deps.binary();
+  }
+
+  focus(context: DeploymentContext): void {
+    if (!this.ready) {
+      this.pending = context;
+      return;
+    }
+    this.sendContext(context);
+  }
+
+  private sendContext(context: DeploymentContext): void {
+    const value: DeploymentContext = {};
+    if (isIdentifier(context.application)) {
+      value.application = context.application;
+    }
+    if (isIdentifier(context.environment)) {
+      value.environment = context.environment;
+    }
+    if (isDigest(context.digest)) {
+      value.digest = context.digest;
+    }
+    if (value.application || value.digest) {
+      this.post('context', value);
+    }
+  }
+
+  dispose(): void {
+    this.stopPolling();
+    for (const disposable of this.disposables) {
+      disposable.dispose();
+    }
+  }
+
+  private post(command: string, value: unknown): void {
+    void this.panel.webview.postMessage({ command, value });
+  }
+
+  private async handle(message: unknown): Promise<void> {
     if (!isRecord(message) || typeof message.command !== 'string') {
       return;
     }
-    if (message.command === 'refresh') {
-      try {
-        const apps = await runCore(binaryPath, ['app', 'list']);
-        await panel.webview.postMessage({ command: 'applications', value: safeText(apps).slice(0, 10000) });
-      } catch (error) {
-        await panel.webview.postMessage({ command: 'error', value: errorText(error) });
+    try {
+      switch (message.command) {
+        case 'ready':
+          await this.loadApplications();
+          this.ready = true;
+          this.sendContext(this.pending);
+          this.pending = {};
+          return;
+        case 'refresh':
+          return await this.loadApplications();
+        case 'loadReleases':
+          return await this.loadReleases(message.application, message.environment);
+        case 'openRelease':
+          return await this.openRelease(message.digest);
+        case 'selectApplication':
+          return await this.loadInventory(message.application);
+        case 'loadSecrets':
+          return await this.loadSecrets(message.application, message.environment);
+        case 'plan':
+          return await this.exclusive('Creating plan…', () => this.plan(message));
+        case 'preflight':
+          return await this.exclusive('Running read-only preflight on the target hosts…', () => this.preflight(message.digest));
+        case 'approve':
+          return this.approve(message.digest);
+        case 'deploy':
+          return await this.deploy(message.digest, message.riskLevel);
+        case 'reconcile':
+          return await this.exclusive('Reconciling against the hosts…', () => this.reconcile(message.digest));
+        case 'status':
+          await this.refreshStatus(message.digest);
+          return;
+        case 'secret':
+          return this.provisionSecret(message);
+        default:
+          return;
       }
+    } catch (error) {
+      this.post('error', errorText(error));
+    }
+  }
+
+  private async exclusive(label: string, action: () => Promise<void>): Promise<void> {
+    if (this.busy) {
+      this.post('error', 'Another operation is still running.');
       return;
     }
-    if (message.command === 'plan'
-      && typeof message.application === 'string'
-      && typeof message.environment === 'string'
-      && typeof message.services === 'string') {
+    this.busy = true;
+    this.post('busy', label);
+    try {
+      await action();
+    } finally {
+      this.busy = false;
+      this.post('busy', '');
+    }
+  }
+
+  private async loadApplications(): Promise<void> {
+    const output = await runCore(this.binary, ['app', 'list'], PLAN_TIMEOUT);
+    this.post('applications', parseApplicationList(output));
+  }
+
+  private async loadInventory(application: unknown): Promise<void> {
+    if (!isIdentifier(application)) {
+      throw new Error('Choose an application.');
+    }
+    const output = await runCore(this.binary, ['app', 'inventory', application], PLAN_TIMEOUT);
+    this.post('inventory', { application, inventory: parseDeploymentInventory(output) });
+  }
+
+  private async loadSecrets(application: unknown, environment: unknown): Promise<void> {
+    if (!isIdentifier(application) || !isIdentifier(environment)) {
+      return;
+    }
+    const output = await runCore(this.binary, ['secret', 'list', '-application', application, '-environment', environment], PLAN_TIMEOUT);
+    this.post('secrets', parseSecretBindings(output));
+  }
+
+  private async loadReleases(application: unknown, environment: unknown): Promise<void> {
+    if (!isIdentifier(application) || !isIdentifier(environment)) {
+      return;
+    }
+    const output = await runCore(this.binary, ['app', 'releases', application, '-environment', environment, '-limit', '20'], PLAN_TIMEOUT);
+    this.post('releases', { application, environment, releases: parseReleaseList(output) });
+  }
+
+  private async openRelease(digest: unknown): Promise<void> {
+    if (!isDigest(digest)) {
+      throw new Error('Unknown release.');
+    }
+    const plan = parsePlan(await runCore(this.binary, ['app', 'show', digest], PLAN_TIMEOUT));
+    this.post('plan', plan);
+    await this.refreshStatus(plan.digest);
+  }
+
+  private async plan(message: Record<string, unknown>): Promise<void> {
+    const request = parsePlanRequest(message);
+    const output = await runCore(this.binary, planArgs(request), PLAN_TIMEOUT);
+    const plan = parsePlan(output);
+    this.post('plan', plan);
+    this.deps.onDidChangeState();
+    await this.refreshStatus(plan.digest);
+  }
+
+  private async preflight(digest: unknown): Promise<void> {
+    if (!isDigest(digest)) {
+      throw new Error('Create a plan first.');
+    }
+    const output = await runCore(this.binary, ['app', 'preflight', digest], PREFLIGHT_TIMEOUT);
+    const plan = parsePlan(output);
+    this.post('plan', plan);
+    this.deps.onDidChangeState();
+    await this.refreshStatus(plan.digest);
+  }
+
+  private approve(digest: unknown): void {
+    if (!isDigest(digest)) {
+      throw new Error('Run preflight before approval.');
+    }
+    const terminal = vscode.window.createTerminal({
+      name: 'VPS Pilot: approve',
+      shellPath: this.binary,
+      shellArgs: ['app', 'approve', digest],
+      isTransient: true,
+    });
+    terminal.show();
+    this.post('info', 'Review the plan in the terminal and type the confirmation phrase there. This panel never approves on your behalf.');
+    const started = Date.now();
+    this.startPolling(digest, (status) => status.approval.state === 'active' || Date.now() - started > APPROVAL_WAIT);
+    this.terminals.set(terminal, () => {
+      this.stopPolling();
+      this.deps.onDidChangeState();
+      void this.refreshStatus(digest).catch((error: unknown) => this.post('error', errorText(error)));
+    });
+  }
+
+  private async deploy(digest: unknown, riskLevel: unknown): Promise<void> {
+    if (!isDigest(digest)) {
+      throw new Error('Approve a preflighted plan first.');
+    }
+    const status = parseStatus(await runCore(this.binary, ['app', 'status', digest], PLAN_TIMEOUT));
+    if (status.approval.state !== 'active') {
+      throw new Error('The plan has no active approval. Approve it in the terminal first.');
+    }
+    const critical = riskLevel === 'critical' || status.riskLevel === 'critical';
+    const choice = await vscode.window.showWarningMessage(
+      critical
+        ? 'Deploy a HIGH-RISK plan that overrides the base policy? Data and schema changes are not rolled back automatically.'
+        : 'Deploy the approved plan to the target hosts?',
+      { modal: true, detail: `Plan ${digest.slice(7, 19)} · approval expires ${status.approval.expires_at ?? 'soon'}` },
+      'Deploy',
+    );
+    if (choice !== 'Deploy') {
+      return;
+    }
+    await this.exclusive('Deploying…', async () => {
+      this.startPolling(digest, () => false, 1500);
       try {
-        const result = await runCore(binaryPath, [
-          'app', 'plan', message.application, message.environment,
-          message.services.split(',').map((item) => item.trim()).filter(Boolean).join(','),
-        ]);
-        await panel.webview.postMessage({ command: 'plan', value: safeText(result).slice(0, 100000) });
+        const result = await execCore(this.binary, ['app', 'deploy', digest], DEPLOY_TIMEOUT);
+        this.post('result', { ok: result.ok, output: summarizeResult(result.stdout), error: result.ok ? '' : result.stderr });
+      } finally {
+        this.stopPolling();
+        this.deps.onDidChangeState();
+        await this.refreshStatus(digest);
+      }
+    });
+  }
+
+  private async reconcile(digest: unknown): Promise<void> {
+    if (!isDigest(digest)) {
+      throw new Error('Create a plan first.');
+    }
+    const result = await execCore(this.binary, ['app', 'reconcile', digest], PREFLIGHT_TIMEOUT);
+    this.post('result', { ok: result.ok, output: summarizeResult(result.stdout), error: result.ok ? '' : result.stderr });
+    await this.refreshStatus(digest);
+  }
+
+  private provisionSecret(message: Record<string, unknown>): void {
+    const request = parseSecretRequest(message);
+    const terminal = openSecretTerminal(this.binary, secretArgs(request));
+    this.post('info', `Enter the value for ${request.name} in the terminal. It is sent to the host over SFTP and never passes through this panel.`);
+    this.terminals.set(terminal, () => {
+      this.deps.onDidChangeState();
+      void this.loadSecrets(request.application, request.environment).catch((error: unknown) => this.post('error', errorText(error)));
+    });
+  }
+
+  private async refreshStatus(digest: unknown): Promise<ReturnType<typeof parseStatus> | undefined> {
+    if (!isDigest(digest)) {
+      return undefined;
+    }
+    const status = parseStatus(await runCore(this.binary, ['app', 'status', digest], PLAN_TIMEOUT));
+    this.post('status', status);
+    return status;
+  }
+
+  private startPolling(digest: string, done: (status: ReturnType<typeof parseStatus>) => boolean, intervalMs = 2000): void {
+    this.stopPolling();
+    const tick = async (): Promise<void> => {
+      try {
+        const status = await this.refreshStatus(digest);
+        if (status && (done(status) || (isTerminalPhase(status.phase) && !this.busy))) {
+          this.stopPolling();
+        }
       } catch (error) {
-        await panel.webview.postMessage({ command: 'error', value: errorText(error) });
+        this.post('error', errorText(error));
+        this.stopPolling();
+      }
+    };
+    this.pollTimer = setInterval(() => { void tick(); }, intervalMs);
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+}
+
+function summarizeResult(stdout: string): string {
+  try {
+    const value: unknown = JSON.parse(stdout);
+    if (!isRecord(value)) {
+      return '';
+    }
+    const parts = [`status: ${clean(String(value.status ?? 'unknown'))}`];
+    for (const key of ['applied_services', 'attempted_services', 'observed_services', 'divergences']) {
+      const list = value[key];
+      if (Array.isArray(list) && list.length > 0) {
+        parts.push(`${key.replace('_', ' ')}: ${list.map((item) => clean(String(item), 120)).join(', ')}`);
       }
     }
-  });
-}
-
-function htmlFor(webview: vscode.Webview): string {
-  const nonce = Math.random().toString(36).slice(2);
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style nonce="${nonce}">
-body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); padding: 16px; }
-label { display:block; margin-top:10px; } input { width:min(720px,100%); box-sizing:border-box; }
-button { margin-top:12px; margin-right:8px; } pre { max-height:60vh; overflow:auto; padding:12px; border:1px solid var(--vscode-widget-border); white-space:pre-wrap; }
-.error { color:var(--vscode-errorForeground); } .muted { color:var(--vscode-descriptionForeground); }
-</style>
-</head>
-<body>
-<h2>VPS Pilot Deployment</h2>
-<p class="muted">Only review and approval-bound typed operations are supported. Secrets are never entered here.</p>
-<label>Application <input id="application" autocomplete="off"></label>
-<label>Environment <input id="environment" value="staging"></label>
-<label>Services <input id="services" placeholder="api,worker,frontend"></label>
-<button id="list">Refresh applications</button>
-<button id="plan">Create preview plan</button>
-<pre id="applications"></pre>
-<pre id="output"></pre>
-<script nonce="${nonce}">
-const vscode = acquireVsCodeApi();
-document.getElementById('list').onclick = () => vscode.postMessage({command:'refresh'});
-document.getElementById('plan').onclick = () => vscode.postMessage({
-  command:'plan',
-  application:document.getElementById('application').value.trim(),
-  environment:document.getElementById('environment').value.trim(),
-  services:document.getElementById('services').value.trim()
-});
-window.addEventListener('message', event => {
-  const message = event.data;
-  if (message.command === 'applications') document.getElementById('applications').textContent = message.value;
-  if (message.command === 'plan') document.getElementById('output').textContent = message.value;
-  if (message.command === 'error') {
-    document.getElementById('output').textContent = message.value;
-    document.getElementById('output').className = 'error';
+    return parts.join('\n');
+  } catch {
+    return '';
   }
-});
-</script>
-</body>
-</html>`;
-}
-
-function runCore(binary: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(binary, args, {
-      encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024, windowsHide: true,
-    }, (error, stdout, stderr) => {
-      if (error) {
-        reject(new Error(safeText(stderr.trim() || error.message).slice(0, 300)));
-        return;
-      }
-      resolve(stdout);
-    });
-  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function safeText(value: string): string {
-  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 100000);
-}
-
 function errorText(error: unknown): string {
-  return error instanceof Error ? safeText(error.message).slice(0, 300) : 'Unknown error';
+  return error instanceof Error ? clean(error.message) : 'Unknown error';
 }
