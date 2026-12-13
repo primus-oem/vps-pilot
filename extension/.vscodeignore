@@ -10,3 +10,5 @@ tsconfig*.json
 node_modules/**
 out/**/*.map
 **/*.vsix
+# Source artwork; the packaged icons are media/icon.png and media/activity.svg.
+media/pilot-logo.png

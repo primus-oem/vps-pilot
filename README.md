@@ -1,7 +1,7 @@
 # VPS Pilot
 
 <p align="center">
-  <img src="./extension/media/pilot-logo.png" alt="VPS Pilot logo" width="180">
+  <img src="./extension/media/icon.png" alt="VPS Pilot logo" width="140">
 </p>
 
 VPS Pilot is a local Go MCP server and CLI, with a TypeScript extension for Visual Studio Code. The project is intended to help operators inspect and manage multi-service applications on VPS hosts through explicit, reviewable operations.
