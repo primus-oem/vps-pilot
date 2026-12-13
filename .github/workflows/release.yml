@@ -1,0 +1,134 @@
+name: Release
+
+# Publishes VPS Pilot to the VS Code Marketplace.
+#
+# Trigger: push a tag vX.Y.Z that matches extension/package.json "version".
+# Manual runs (workflow_dispatch) build and test everything; they publish only
+# when "publish" is checked.
+#
+# Authentication uses Marketplace trusted publishing (GitHub OIDC): no token
+# is stored. The publisher's trusted publishing policy must name this
+# repository, the workflow file release.yml and the environment "marketplace".
+# Add required reviewers to that environment to get a manual go/no-go gate
+# before anything is public.
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to the VS Code Marketplace and create a GitHub release
+        type: boolean
+        default: false
+      pre_release:
+        description: Publish on the Marketplace pre-release channel
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        name: Check the tag matches the extension version
+        run: |
+          version=$(node -p "require('./extension/package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match extension/package.json version $version"
+            exit 1
+          fi
+
+  verify:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: [version, verify]
+    name: package (${{ matrix.target }})
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [linux-x64, linux-arm64, darwin-x64, darwin-arm64, win32-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+        working-directory: extension
+      - name: Build and bundle the core for ${{ matrix.target }}
+        run: node scripts/bundle-core.mjs --target ${{ matrix.target }} --version ${{ needs.version.outputs.version }}
+        working-directory: extension
+      - name: Package platform-specific VSIX
+        run: npx vsce package --no-dependencies --target ${{ matrix.target }} --out ../dist/vps-pilot-${{ matrix.target }}-${{ needs.version.outputs.version }}.vsix
+        working-directory: extension
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix-${{ matrix.target }}
+          path: dist/*.vsix
+          if-no-files-found: error
+
+  publish:
+    needs: [version, package]
+    if: github.ref_type == 'tag' || inputs.publish
+    runs-on: ubuntu-latest
+    environment:
+      name: marketplace
+      url: https://marketplace.visualstudio.com/items?itemName=PetruReaboi.vps-pilot
+    permissions:
+      contents: write   # GitHub release
+      id-token: write   # OIDC token for Marketplace trusted publishing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+        working-directory: extension
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vsix-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum *.vsix | tee SHA256SUMS
+      - name: Publish to the VS Code Marketplace (trusted publishing)
+        working-directory: extension
+        run: |
+          flags=(--oidc)
+          if [[ "${{ inputs.pre_release }}" == "true" ]]; then flags+=(--pre-release); fi
+          npx vsce publish "${flags[@]}" --packagePath ../dist/*.vsix
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.vsix dist/SHA256SUMS --clobber
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "VPS Pilot $VERSION" \
+              --generate-notes --prerelease dist/*.vsix dist/SHA256SUMS
+          fi

@@ -4,10 +4,18 @@ import { runCore } from './coreClient';
 import { DeploymentContext, openDeploymentPanel, openSecretTerminal } from './deploymentView';
 import { openHostDashboard } from './hostDashboard';
 import { clean, HostRow, parseSecretRequest, secretArgs } from './coreProtocol';
-import { createServerConfiguration, validateServerBinary } from './serverConfiguration';
+import { createServerConfiguration, resolveCore, ResolvedCore, validateServerBinary } from './serverConfiguration';
 
-export function activate(context: vscode.ExtensionContext): void {
-  const binary = (): string => createServerConfiguration(vscode.workspace.getConfiguration('vpsPilot').get<string>('binaryPath')).command;
+/** Returned from activate() for the integration tests; not a public API. */
+export interface ExtensionApi {
+  tree: ControlTreeProvider;
+  resolveCore: () => ResolvedCore;
+}
+
+export function activate(context: vscode.ExtensionContext): ExtensionApi {
+  const version = String((context.extension.packageJSON as { version?: unknown }).version ?? '0.0.0');
+  const core = (): ResolvedCore => resolveCore(vscode.workspace.getConfiguration('vpsPilot').get<string>('binaryPath'), context.extensionPath);
+  const binary = (): string => core().command;
   const definitionsChanged = new vscode.EventEmitter<void>();
   const tree = new ControlTreeProvider(binary);
   const treeView = vscode.window.createTreeView('vpsPilot.inventory', { treeDataProvider: tree, showCollapseAll: true });
@@ -99,6 +107,52 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       });
     }),
+    vscode.commands.registerCommand('vpsPilot.addHost', async () => {
+      const ask = (prompt: string, options: { value?: string; placeHolder?: string; optional?: boolean; validate: (value: string) => string | undefined }): Thenable<string | undefined> =>
+        vscode.window.showInputBox({
+          prompt, value: options.value, placeHolder: options.placeHolder, ignoreFocusOut: true,
+          validateInput: (value) => (options.optional && value.trim() === '' ? undefined : options.validate(value.trim())),
+        });
+      const alias = await ask('SSH alias (as in ~/.ssh/config, or a new name)', {
+        placeHolder: 'staging-1', validate: (value) => (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value) ? undefined : 'Letters, digits and ._- only'),
+      });
+      if (!alias) return;
+      const environment = await ask('Environment of this host', {
+        value: 'staging', validate: (value) => (/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value) ? undefined : 'Letters, digits, _ and - only'),
+      });
+      if (!environment) return;
+      const host = await ask('Host name or IP (leave empty to use HostName from ~/.ssh/config)', {
+        optional: true, validate: (value) => (/^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$/.test(value) ? undefined : 'Enter a host name or IP address'),
+      });
+      if (host === undefined) return;
+      const user = await ask('SSH user (leave empty to use User from ~/.ssh/config)', {
+        optional: true, validate: (value) => (/^[a-z_][a-z0-9_.-]{0,31}$/i.test(value) ? undefined : 'Enter a valid user name'),
+      });
+      if (user === undefined) return;
+      const port = await ask('SSH port', {
+        value: '22', validate: (value) => (/^\d{1,5}$/.test(value) && Number(value) >= 1 && Number(value) <= 65535 ? undefined : 'Enter a port between 1 and 65535'),
+      });
+      if (!port) return;
+      const args = ['host', 'add', '-alias', alias.trim(), '-environment', environment.trim(), '-port', port.trim()];
+      if (host.trim()) args.push('-host', host.trim());
+      if (user.trim()) args.push('-user', user.trim());
+      try {
+        await runCore(binary(), args, 15_000);
+        tree.refresh();
+        const choice = await vscode.window.showInformationMessage(
+          `Host ${alias.trim()} added. Its host key must already be in ~/.ssh/known_hosts.`, 'Test Connection', 'Open Dashboard',
+        );
+        const added = tree.knownHosts().find((item) => item.alias === alias.trim())
+          ?? { alias: alias.trim(), environment: environment.trim(), endpoint: `${user.trim()}@${host.trim() || alias.trim()}:${port.trim()}` };
+        if (choice === 'Test Connection') {
+          await vscode.commands.executeCommand('vpsPilot.testHostConnection', { kind: 'host', host: added });
+        } else if (choice === 'Open Dashboard') {
+          openHostDashboard(dashboardDeps, added);
+        }
+      } catch (error) {
+        void vscode.window.showErrorMessage(`Could not add host: ${error instanceof Error ? clean(error.message) : 'unknown error'}`);
+      }
+    }),
     vscode.commands.registerCommand('vpsPilot.importManifest', async () => {
       const files = await vscode.window.showOpenDialog({
         canSelectMany: false, openLabel: 'Import manifest', filters: { 'VPS Pilot manifest': ['yaml', 'yml'] },
@@ -150,7 +204,13 @@ export function activate(context: vscode.ExtensionContext): void {
   const provider = vscode.lm.registerMcpServerDefinitionProvider('vps-pilot.mcp', {
     onDidChangeMcpServerDefinitions: definitionsChanged.event,
     provideMcpServerDefinitions: () => {
-      const configuration = createServerConfiguration(vscode.workspace.getConfiguration('vpsPilot').get<string>('binaryPath'));
+      let configuration;
+      try {
+        configuration = createServerConfiguration(binary(), version);
+      } catch (error) {
+        void vscode.window.showErrorMessage(`VPS Pilot core could not start: ${error instanceof Error ? error.message : 'unknown error'}`);
+        return [];
+      }
       const validationError = validateServerBinary(configuration.command);
       if (validationError) {
         void vscode.window.showErrorMessage(`VPS Pilot core could not start: ${validationError}`);
@@ -169,6 +229,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(provider, definitionsChanged, configurationChanged, treeView, tree, ...commands, {
     dispose: () => { if (refreshTimer) clearTimeout(refreshTimer); },
   });
+  return { tree, resolveCore: core };
 }
 
 export function deactivate(): void {}

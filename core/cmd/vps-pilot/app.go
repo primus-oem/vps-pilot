@@ -25,6 +25,10 @@ func runAppCommand(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: vps-pilot app <validate|import|list|graph|inventory|plan|show|preflight|approve|deploy|reconcile|status|releases>")
 	}
+	if args[0] == "validate" {
+		// Validation is purely local and never needs the state database.
+		return validateManifest(args[1:])
+	}
 	store, err := state.OpenDefault(ctx)
 	if err != nil {
 		return err
@@ -46,8 +50,6 @@ func runAppCommand(ctx context.Context, args []string) error {
 		return approvePlan(ctx, store, args[1:])
 	case "plan":
 		return planRelease(ctx, store, args[1:])
-	case "validate":
-		return validateManifest(args[1:])
 	case "import":
 		return importManifest(ctx, store, args[1:])
 	case "list":

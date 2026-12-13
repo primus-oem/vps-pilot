@@ -1,0 +1,46 @@
+apiVersion: vpspilot.dev/v1alpha1
+kind: Application
+metadata:
+  name: shop
+environments:
+  staging:
+    hosts: [staging]
+    allowedRegistries: [registry.example.test]
+hosts:
+  staging:
+    sshAlias: staging-ssh
+    allowedRoot: /srv/apps/shop
+    hostKeyRef: known_hosts/staging
+services:
+  database:
+    stateful: true
+    image:
+      registry: registry.example.test/acme/postgres
+      digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    health:
+      type: compose
+      urlRef: database-health
+    deploy:
+      driver: compose
+      project: shop
+      file: /srv/apps/shop/compose.yaml
+      service: postgres
+      hosts: [staging]
+  api:
+    image:
+      registry: registry.example.test/acme/api
+      digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    health:
+      type: compose
+      urlRef: api-health
+    secrets:
+      DB_PASSWORD:
+        ref: secret://shop/staging/db-password
+        injection: file
+    deploy:
+      driver: compose
+      project: shop
+      file: /srv/apps/shop/compose.yaml
+      service: api
+      hosts: [staging]
+    dependsOn: [database]

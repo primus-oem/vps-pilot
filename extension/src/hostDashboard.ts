@@ -48,13 +48,22 @@ class HostDashboard {
     this.panel.reveal();
   }
 
+  private disposed = false;
+
   dispose(): void {
-    this.setAuto(false);
+    this.disposed = true;
+    if (this.auto) {
+      clearInterval(this.auto);
+      this.auto = undefined;
+    }
     this.subscription.dispose();
   }
 
   private post(command: string, value?: unknown): void {
-    void this.panel.webview.postMessage({ command, value });
+    // A health check can finish after the panel was closed.
+    if (!this.disposed) {
+      void this.panel.webview.postMessage({ command, value });
+    }
   }
 
   private async handle(message: unknown): Promise<void> {

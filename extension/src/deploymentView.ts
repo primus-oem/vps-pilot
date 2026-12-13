@@ -124,7 +124,10 @@ class DeploymentController {
     }
   }
 
+  private disposed = false;
+
   dispose(): void {
+    this.disposed = true;
     this.stopPolling();
     for (const disposable of this.disposables) {
       disposable.dispose();
@@ -132,7 +135,10 @@ class DeploymentController {
   }
 
   private post(command: string, value: unknown): void {
-    void this.panel.webview.postMessage({ command, value });
+    // Long operations (preflight, deploy) can finish after the panel was closed.
+    if (!this.disposed) {
+      void this.panel.webview.postMessage({ command, value });
+    }
   }
 
   private async handle(message: unknown): Promise<void> {

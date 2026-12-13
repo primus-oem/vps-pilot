@@ -1,6 +1,12 @@
+# Only the compiled extension, media, bundled core, README, CHANGELOG and LICENSE ship.
 .test-out/**
+.vscode-test/**
+.vscode-test.mjs
 src/**
 tests/**
+scripts/**
 tsconfig*.json
 .gitignore
 node_modules/**
+out/**/*.map
+**/*.vsix

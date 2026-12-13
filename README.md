@@ -42,7 +42,7 @@ The deployment executor, secret binding, overrides and MCP/CLI entry points have
 ## Requirements
 
 - Go 1.25 or newer
-- Node.js 20 or newer and npm
+- Node.js 22 or newer and npm
 
 ## Build and Test
 
@@ -55,15 +55,39 @@ go vet ./...
 go build ./cmd/vps-pilot
 ```
 
-Run the extension checks:
+Run the extension checks. Tests run on three levels:
 
 ```sh
 cd extension
 npm ci
-npm audit
-npm test
+npm audit --omit=dev
+npm test                  # unit tests + webview tests (real media/ scripts in a DOM)
+npm run test:integration  # real VS Code Extension Host with the bundled core
 npm run compile
 ```
+
+`npm run test:integration` builds the core for the current platform into `extension/bin/` (with `SHA256SUMS`), downloads VS Code stable into `extension/.vscode-test/`, and runs the suite in `tests/integration/`. The core runs with a private temporary state directory (`VPS_PILOT_STATE_DIR`), so your real state is never read or written. On headless Linux, wrap the command in `xvfb-run -a`.
+
+## Install
+
+Install **VPS Pilot** (`PetruReaboi.vps-pilot`) from the VS Code Marketplace. Each platform package (linux-x64, linux-arm64, darwin-x64, darwin-arm64, win32-x64) bundles the core, which the extension verifies against its SHA-256 checksum before starting it.
+
+To try a local build instead:
+
+```sh
+cd extension
+npm run bundle-core && npx vsce package --no-dependencies
+code --install-extension vps-pilot-*.vsix
+```
+
+## Release
+
+Releases are published by `.github/workflows/release.yml`:
+
+1. Bump `version` in `extension/package.json` and add a `CHANGELOG.md` entry.
+2. Push a tag `vX.Y.Z` that matches the version.
+3. The workflow runs the full CI (Go race tests, Docker integration, unit, webview and VS Code integration tests on Linux and macOS), packages five platform VSIX files with the bundled core, and waits for approval in the `marketplace` environment.
+4. Once approved, it publishes to the VS Code Marketplace through trusted publishing (GitHub OIDC, no stored token) and attaches the VSIX files and `SHA256SUMS` to a GitHub release.
 
 Start the local MCP server from `core/`:
 
@@ -71,7 +95,7 @@ Start the local MCP server from `core/`:
 go run ./cmd/vps-pilot mcp
 ```
 
-The server uses stdio for MCP. Its standard output is reserved for the protocol; diagnostics are written to standard error. The `mcp` command creates local state under the operating system's user configuration directory.
+The server uses stdio for MCP. Its standard output is reserved for the protocol; diagnostics are written to standard error. The `mcp` command creates local state under the operating system's user configuration directory, or in `$VPS_PILOT_STATE_DIR` when that variable is set to an absolute path.
 
 ## Security Direction
 

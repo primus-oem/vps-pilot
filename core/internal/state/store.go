@@ -61,12 +61,32 @@ type Store struct {
 	db *sql.DB
 }
 
-func OpenDefault(ctx context.Context) (*Store, error) {
+// StateDirEnv overrides the local state directory. It exists for isolated
+// test runs and multiple local profiles; the directory must be private.
+const StateDirEnv = "VPS_PILOT_STATE_DIR"
+
+// DefaultPath returns the state database path: $VPS_PILOT_STATE_DIR/state.db
+// when the override is set, otherwise <user config dir>/vps-pilot/state.db.
+func DefaultPath() (string, error) {
+	if override := os.Getenv(StateDirEnv); override != "" {
+		if !filepath.IsAbs(override) {
+			return "", fmt.Errorf("%s must be an absolute path", StateDirEnv)
+		}
+		return filepath.Join(filepath.Clean(override), "state.db"), nil
+	}
 	configDir, err := os.UserConfigDir()
 	if err != nil {
-		return nil, fmt.Errorf("resolve user config directory: %w", err)
+		return "", fmt.Errorf("resolve user config directory: %w", err)
 	}
-	return Open(ctx, filepath.Join(configDir, "vps-pilot", "state.db"))
+	return filepath.Join(configDir, "vps-pilot", "state.db"), nil
+}
+
+func OpenDefault(ctx context.Context) (*Store, error) {
+	path, err := DefaultPath()
+	if err != nil {
+		return nil, err
+	}
+	return Open(ctx, path)
 }
 
 func Open(ctx context.Context, databasePath string) (*Store, error) {

@@ -12,3 +12,5 @@
 /extension/*.vsix
 /core/dist/
 /extension/SHA256SUMS.txt
+/extension/bin/
+/extension/.vscode-test/

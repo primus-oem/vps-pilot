@@ -2,18 +2,22 @@ package mcpserver
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/primus-oem/vps-pilot/core/internal/state"
 )
 
 func TestStdioServerExposesPolicyCapabilities(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "vps-pilot-test", Version: "test"}, nil)
-	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: exec.Command("go", "run", "../../cmd/vps-pilot", "mcp")}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: isolatedCore(t)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +46,7 @@ func TestStdioServerExposesDeploymentToolsWithoutExecutingUnknownPlans(t *testin
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "vps-pilot-test", Version: "test"}, nil)
-	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: exec.Command("go", "run", "../../cmd/vps-pilot", "mcp")}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: isolatedCore(t)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +68,7 @@ func TestStdioServerListsHostsAndApplicationsSafely(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "vps-pilot-test", Version: "test"}, nil)
-	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: exec.Command("go", "run", "../../cmd/vps-pilot", "mcp")}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: isolatedCore(t)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,4 +95,13 @@ func TestStdioServerListsHostsAndApplicationsSafely(t *testing.T) {
 	if !ok || content["status"] != "error" {
 		t.Fatalf("unexpected app_inventory response: %#v", result.StructuredContent)
 	}
+}
+
+// isolatedCore starts the MCP server with a private, temporary state
+// directory so tests never read or write the user's real state database.
+func isolatedCore(t *testing.T) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("go", "run", "../../cmd/vps-pilot", "mcp")
+	cmd.Env = append(os.Environ(), state.StateDirEnv+"="+filepath.Join(t.TempDir(), "state"))
+	return cmd
 }
