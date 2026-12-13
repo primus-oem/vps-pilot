@@ -79,7 +79,9 @@ jobs:
         run: node scripts/bundle-core.mjs --target ${{ matrix.target }} --version ${{ needs.version.outputs.version }}
         working-directory: extension
       - name: Package platform-specific VSIX
-        run: npx vsce package --no-dependencies --target ${{ matrix.target }} --out ../dist/vps-pilot-${{ matrix.target }}-${{ needs.version.outputs.version }}.vsix
+        run: |
+          mkdir -p ../dist
+          npx vsce package --no-dependencies --target ${{ matrix.target }} --out ../dist/vps-pilot-${{ matrix.target }}-${{ needs.version.outputs.version }}.vsix
         working-directory: extension
       - uses: actions/upload-artifact@v4
         with:
